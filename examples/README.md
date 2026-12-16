@@ -132,7 +132,7 @@ Replacing the L2 timeline with a zero-LLM-cost **L2 Repo Map** (file paths, `cid
 | **Fits `128K` (`75K–270K` chars)** | `marshmallow`, `uvw`, `retrofit`, `express`, `tokio-rs/tracing`, `nsq` | `73.3%` fn / `76.7%` file (`883 MB` KV) | **`90.0%` fn (`+16.7`) / `96.7%` file (`+20.0`)** (`82 MB` KV, `1.17 MB` RAM) | **`10.8×`** |
 | **Exceeds `128K` (`407K–757K` chars)** | `poetry`, `polybar`, `gctoolkit`, `openai-node`, `helix`, `frp` | *OOC (`>128K` ceiling)* | **`63.3%` fn / `83.3%` file** (`98 MB` KV, `1.67 MB` RAM) | **∞** |
 
-*(Note: 100% dense CPU ONNX indexing of a full `1M`-token repo is a one-time ~10–13 min ingest cost per repo on CPU with `0 MB` GPU VRAM, amortized across queries and checkpointable via `snapshot_bytes()`; selective embedding or an ONNX GPU/CoreML EP reduces this to seconds.)*
+*(Note on indexing time: in normal incremental agentic/chat usage, only a few chunks spill out of L1 per turn — `~40–150 ms` on CPU, invisible alongside LLM generation. The benchmark's cold-start dense indexing of an entire `1M`-token repo from scratch is a one-time worst case amortized across queries, checkpointable via `snapshot_bytes()`, or avoidable via instant FTS5 ingest [`2.2s` @ `4M` tok] + background dense backfill / optional GPU ONNX EP.)*
 
 ### Reference: `Qwen3.5-4B` & `CogCore-Qwen3.5-4B-v91` (`256K` Full KV vs. `CogCache` Tools)
 
