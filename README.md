@@ -2,7 +2,7 @@
 
 **Ephemeral, OS-style L1–L3 virtual memory for LLMs** — built in Rust with statically bundled **SQLite + FTS5 + `sqlite-vec` + `zlib` + CPU ONNX `EmbeddingGemma-2`**.
 
-- **Zero Python runtime required:** Ships as `libcogcache.so`/`.dylib`/`.a` + `cogcache.h` for C/C++, `llama.cpp`, Swift, Kotlin/JNI, Go, or Node.
+- **Zero Python runtime required:** Ships as `libcogcache_ffi.so`/`.dylib`/`.a` + `cogcache.h` for C/C++, `llama.cpp`, Swift, Kotlin/JNI, Go, or Node.
 - **Zero-PyTorch Python bindings:** `PyO3` / `maturin` wheel (`import cogcache`) with **0 MB GPU VRAM** and no PyTorch/`transformers`/`numpy` dependency.
 - **Auto-downloading CPU ONNX embeddings:** Downloads the slim Apache-2.0 Q4 `EmbeddingGemma-2` bundle (~198 MB) from HuggingFace (`johnrobinsn/cogcache-embeddinggemma-2-onnx`, configurable) on first use and caches locally.
 - **Built-in virtual-memory primitives:**
@@ -81,6 +81,29 @@ hits = cc.l3_search("what did we decide about the port?", top_k=5)
 span = cc.l3_read_neighbors(hits[0]["cid"], before=2, after=2)
 snap = cc.snapshot_bytes()  # Portable checkpoint blob
 ```
+
+## Examples & Model Performance
+
+See **[examples/README.md](examples/README.md)** for full setup guides, `vLLM` launch flags, and complete benchmarks:
+- **[examples/vllm_agent.py](examples/vllm_agent.py)** — Minimal zero-PyTorch Python agent wiring Rust `cogcache` to any OpenAI-compatible tool-calling LLM (`google/gemma-4-E4B-it`, `Qwen/Qwen3.5-4B`, etc.).
+- **[examples/c_smoke.c](examples/c_smoke.c)** — Pure C11 zero-Python example using `cogcache.h` + `libcogcache_ffi`.
+
+> **Tool-calling caveat:** Active page-fault tools (`l3_search` + `l3_read_neighbors`) require a model with reliable native function calling (e.g., `google/gemma-4-E4B-it`, `Qwen/Qwen3.5-4B`, `CogCore-Qwen3.5-4B-v91`, or larger models). Small/weak tool callers (e.g., `2B` models) can over-search or hallucinate chunk IDs; for those models, use passive `store.search_adaptive(...)` pre-retrieval instead.
+
+### Headline Benchmark: `google/gemma-4-E4B-it` (`128K` Full KV vs. Rust `CogCache`)
+
+Measured end-to-end with [examples/vllm_agent.py](examples/vllm_agent.py) + CPU Q4 ONNX `EmbeddingGemma-2` (`0 MB` embedder VRAM, zero PyTorch):
+
+| Benchmark | Context | `Gemma 4 E4B` Full KV (`128K`) | `Gemma 4 E4B` **Rust `CogCache`** | Full KV VRAM | `CogCache` KV VRAM | KV Savings |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: |
+| **NoLiMa Zero-Overlap `32K`** | `21K` tok | `80.0%` | **`85.0%`** (`100%` Rec@6) | `367.9 MB` | **`35.8 MB`** | **`10.3×`** |
+| **NoLiMa Zero-Overlap `100K`** | `64K` tok | `90.0%` | **`90.0%`** (`100%` Rec@6) | `1,066.3 MB` | **`35.0 MB`** | **`30.5×`** |
+| **LoCoMo-MC10** (`n=100`, Tool-Cold) | `~25K` tok | **`71.0%`** | **`69.0%`** (`adv=85% vs 60%`) | `399.5 MB` | **`86.9 MB`** | **`4.6×`** |
+| **MemoryAgentBench `CR-SH 64K`** (Tools) | `78K` tok | `64.0%` | **`88.0%`** (`+24 pts`) | `1,304.4 MB` | **`41.9 MB`** | **`31.1×`** |
+| **MemoryAgentBench `TTL-Bank77 100K`** | `120K` tok | `88.0%` | **`96.0%`** (`+8 pts`) | `1,981.2 MB` | **`22.3 MB`** | **`88.8×`** |
+| **5-Benchmark Mean** | `21K–120K` | **`78.6%`** | **`85.6%` (`+7.0`)** | **`1,023.9 MB`** | **`44.4 MB`** | **`23.1×` avg** |
+
+---
 
 ## Build & Test
 ```bash

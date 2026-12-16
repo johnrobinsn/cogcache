@@ -1,0 +1,105 @@
+# CogCache Examples
+
+Runnable end-to-end examples showing how to wire the native Rust **`cogcache`** engine (CPU Q4 ONNX `EmbeddingGemma-2`, **`0 MB` GPU VRAM**, zero PyTorch) to a live LLM or pure C11 application.
+
+| File | Stack | What it shows |
+| :--- | :--- | :--- |
+| [vllm_agent.py](vllm_agent.py) | Python (stdlib `urllib` + Rust `cogcache`, zero PyTorch) | Full multi-turn OpenAI tool-calling loop (`l3_search` + `l3_read_neighbors` + pinned L2 timeline) over an ephemeral `:memory:` store against any OpenAI-compatible server (`vLLM`, `llama-server`, etc.) |
+| [c_smoke.c](c_smoke.c) | Pure C11 (`cogcache.h` + `libcogcache_ffi`, zero Python) | In-memory L2 + L3 ingestion, CPU ONNX hybrid search, neighbor expansion, FIFO eviction, and portable byte-snapshot serialization |
+
+---
+
+## Important Caveat: Tool-Calling Model Quality
+
+CogCache supports two retrieval modes:
+
+1. **Active Page-Fault Tools (`l3_search` + `l3_read_neighbors`) — Recommended for strong tool-calling models:**
+   The model sees a tiny pinned L2 structural outline (~350 tokens) and actively calls `l3_search(query)` and `l3_read_neighbors(cid, before, after)` to page evicted spans back into L1 on demand.
+   **Caveat:** Active tool calling requires a model with reliable native function calling and disciplined search behavior.
+   - **Too weak (`< 3B` / weak tool callers):** In our tests, `google/gemma-4-E2B-it` (`2.3B` effective) over-searched on `88%` of questions and occasionally hallucinated invalid chunk IDs, *dropping* LoCoMo accuracy from `47%` (passive) to `39%` (tools).
+   - **Works well (`>= 4B` strong native tool callers):** **`google/gemma-4-E4B-it`** (`4.5B` effective, Apache 2.0), **`Qwen/Qwen3.5-4B`** (with `qwen3_coder` tool parser), and RLVR-trained tool models like **`CogCore-Qwen3.5-4B-v91`** (as well as larger 14B–31B+ / frontier API models) issue surgical, low-turn queries and match or beat native `128K–256K` Full KV at `5×–89×` less KV-cache VRAM.
+2. **Passive Pre-Retrieval (`store.search_adaptive(...)`) — Fallback for non-tool-calling / small models:**
+   If your target model does not support reliable function calling, skip tool definitions and inject `store.search_adaptive(question, mode="hybrid", max_anchors=6, neighbor_radius=1)` directly into the prompt (this is still enough for `100%` Recall@6 on `NoLiMa` and `96%` on `TTL-Bank77`).
+
+---
+
+## 1. Wiring `google/gemma-4-E4B-it` via `vLLM` (`vllm_agent.py`)
+
+### Build the zero-PyTorch Python extension
+```bash
+cd crates/cogcache-py
+maturin develop --release
+```
+
+### Start `vLLM` with native Gemma 4 tool calling
+```bash
+vllm serve google/gemma-4-E4B-it \
+  --port 8199 \
+  --max-model-len 131072 \
+  --enable-auto-tool-choice \
+  --tool-call-parser gemma4 \
+  --reasoning-parser gemma4 \
+  --served-model-name gemma4-e4b
+```
+
+*(For **`Qwen/Qwen3.5-4B`**, serve with `--tool-call-parser qwen3_coder --reasoning-parser qwen3` and pass `--model Qwen/Qwen3.5-4B` to the script.)*
+
+### Run the demo
+```bash
+python3 examples/vllm_agent.py --base-url http://127.0.0.1:8199 --model gemma4-e4b
+```
+
+Expected output (verified live on `google/gemma-4-E4B-it` with CPU Q4 ONNX embeddings):
+```text
+1) Loading CPU ONNX EmbeddingGemma-2 (auto-downloads from HuggingFace, 0 MB GPU VRAM)...
+2) Ingesting 200-session synthetic history into ephemeral :memory: CogCache...
+   Ingested 200 chunks | :memory: DB = 0.56 MB
+
+3) Asking gemma4-e4b: What is the FINAL launch codename of Maya's mentor's secret project?
+   Answer:      Project Solaris-7
+   Tool trace:  ["l3_search('Maya mentor secret project codename')", 'FINAL:Project Solaris-7']
+   Peak tokens: 2,114 | Wall: 32.86s
+```
+
+---
+
+## 2. Measured Performance: Full KV vs. Rust `CogCache` (`0 MB` Embedder VRAM)
+
+### Headline Public Model: `google/gemma-4-E4B-it` (`128K` Full KV vs. Rust `CogCache` + CPU Q4 ONNX)
+
+Evaluated end-to-end using [vllm_agent.py](vllm_agent.py) + the native Rust `cogcache` extension (`0 MB` GPU VRAM for embeddings, ephemeral `:memory:` SQLite + FTS5 + `sqlite-vec int8[768]`) against `google/gemma-4-E4B-it` running at its native `128K` (`131,072`) Full KV ceiling:
+
+| Benchmark | Context | `Gemma 4 E4B` **Full KV (`128K`)** | `Gemma 4 E4B` **Rust `CogCache`** | Full KV VRAM | `CogCache` KV VRAM | KV Savings | Notes |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :--- |
+| **NoLiMa Zero-Overlap `32K`** | `21K` tok | `80.0%` (`232s`) | **`85.0%`** (`149s`) | `367.9 MB` | **`35.8 MB`** | **`10.3×`** | `100%` Recall@6, `1.14 MB` RAM |
+| **NoLiMa Zero-Overlap `100K`** | `64K` tok | `90.0%` (`190s`) | **`90.0%`** (`153s`) | `1,066.3 MB` | **`35.0 MB`** | **`30.5×`** | `100%` Recall@6, `3.24 MB` RAM |
+| **LoCoMo-MC10** (`n=100`, Tool-Cold) | `~25K` tok | **`71.0%`** (`2,857s`) | **`69.0%`** (`2,567s`) | `399.5 MB` | **`86.9 MB`** | **`4.6×`** | `0` trunc vs `8`; `adversarial=85% vs 60%`, `temporal=55% vs 45%` (`115` searches, `15` neighbor reads) |
+| **MemoryAgentBench `CR-SH 64K`** (Tools, `n=25`) | `78K` tok | `64.0%` (`426s`) | **`88.0%`** (`290s`) | `1,304.4 MB` | **`41.9 MB`** | **`31.1×`** | **`+24 pts`** on superseded facts; `0` trunc vs `5`; `2.27 MB` RAM |
+| **MemoryAgentBench `TTL-Bank77 100K`** (`n=25`) | `120K` tok | `88.0%` (`27s`) | **`96.0%`** (`88s`) | `1,981.2 MB` | **`22.3 MB`** | **`88.8×`** | **`+8 pts`** on 5,900-shot ICL; `6.15 MB` RAM |
+| **5-Benchmark Mean** | `21K–120K` | **`78.6%`** | **`85.6%` (`+7.0`)** | **`1,023.9 MB`** | **`44.4 MB`** | **`23.1×` avg** | Faster on 4/5 splits; `0 MB` embedder VRAM |
+
+**Key takeaway on `Gemma 4 E4B`:** Even against a strong native `128K` Full KV baseline (`78.6%`), Rust `CogCache` lifts accuracy by **`+7.0` points (`85.6%`)** while cutting KV-cache memory by **`4.6×–88.8×`** (`22–87 MB` vs. `368–1,981 MB`). On `LoCoMo-MC10`, `Gemma 4 E4B` is slightly conservative on multi-hop follow-up tool calls (`multi_hop=65%` vs. Full KV `90%`, `-2 pts` overall), while crushing adversarial (`85%` vs `60%`) and temporal (`55%` vs `45%`) questions.
+
+### Reference: `Qwen3.5-4B` & `CogCore-Qwen3.5-4B-v91` (`256K` Full KV vs. `CogCache` Tools)
+
+Models with stronger multi-step tool-calling discipline close even the `LoCoMo` multi-hop gap and rescue hybrid linear-attention models from `256K` Full KV collapse:
+
+| Benchmark | Stock `Qwen3.5-4B` Full KV (`256K`) | Stock `Qwen3.5-4B` + `CogCache` | `CogCore-v91` Full KV (`256K`) | `CogCore-v91` + `CogCache` | Peak KV Savings |
+| :--- | :---: | :---: | :---: | :---: | :---: |
+| **MemoryAgentBench Mean (`n=125`)** | `4.8%` | `76.8%` | `40.0%` | **`79.2%`** (`CR-SH=96%`) | **`21×–61×`** |
+| **LongMemEval_S (`n=48`, 31B Judge)** | `4.2%` | **`70.8%`** | `66.7%` | **`68.8%`** (`512s` vs `699s`) | **`16×`** |
+| **LoCoMo-MC10 (`n=100`, Tool-Cold)** | `44.0%` | `72.0%` | **`77.0%`** | **`76.0%`** (`multi_hop=80%`, `2.6×` faster) | **`3.9×`** |
+| **LongBench v2 (`n=48`)** | `10.4%` | `33.3%` | `22.9%` | **`35.4%`** (`2×` faster) | **`12×–24×`** |
+| **NoLiMa `128K` / `E3-Long 4M`** | `45.0%` / OOM | `25.0%*` / `60.0%*` | `90.0%` / OOM | **`95.0%` / `100.0%`** (`23.5 MB` RAM) | **`43×` / ∞** |
+
+---
+
+## 3. Pure C11 Example (Zero Python — `c_smoke.c`)
+
+```bash
+cargo build --release -p cogcache-ffi
+gcc -O2 examples/c_smoke.c -I crates/cogcache-ffi/include \
+  -L target/release -lcogcache_ffi -Wl,-rpath,$PWD/target/release \
+  -o /tmp/cogcache_c_smoke
+/tmp/cogcache_c_smoke
+```
