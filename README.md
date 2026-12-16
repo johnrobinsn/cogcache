@@ -86,11 +86,22 @@ snap = cc.snapshot_bytes()  # Portable checkpoint blob
 
 See **[examples/README.md](examples/README.md)** for full setup guides, `vLLM` launch flags, and complete benchmarks:
 - **[examples/vllm_agent.py](examples/vllm_agent.py)** — Minimal zero-PyTorch Python agent wiring Rust `cogcache` to any OpenAI-compatible tool-calling LLM (`google/gemma-4-E4B-it`, `Qwen/Qwen3.5-4B`, etc.).
+- **[examples/benchmark_4m.py](examples/benchmark_4m.py)** — Runnable **`32K → 115K → 512K → 1M → 4M`** scaling demo comparing Full KV vs. Rust `CogCache` live (plus `--no-llm` CPU-only mode).
 - **[examples/c_smoke.c](examples/c_smoke.c)** — Pure C11 zero-Python example using `cogcache.h` + `libcogcache_ffi`.
 
 > **Tool-calling caveat:** Active page-fault tools (`l3_search` + `l3_read_neighbors`) require a model with reliable native function calling (e.g., `google/gemma-4-E4B-it`, `Qwen/Qwen3.5-4B`, `CogCore-Qwen3.5-4B-v91`, or larger models). Small/weak tool callers (e.g., `2B` models) can over-search or hallucinate chunk IDs; for those models, use passive `store.search_adaptive(...)` pre-retrieval instead.
 
-### Headline Benchmark: `google/gemma-4-E4B-it` (`128K` Full KV vs. Rust `CogCache`)
+### Scaling from `32K` to `4M` Tokens (`google/gemma-4-E4B-it`, Live via [examples/benchmark_4m.py](examples/benchmark_4m.py))
+
+| Scale | Tokens | Full KV (`128K` cap) | **Rust `CogCache`** Acc | **Rust `CogCache`** KV VRAM | Query Time (6 Qs) | `:memory:` RAM |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: |
+| **`32K`** | `32,748` | `83.3%` (`562 MB`, `10.7s`) | **`100.0%` (`6/6`)** | **`49.9 MB`** (`11×` less) | **`6.3s`** | `0.96 MB` |
+| **`115K`** | `114,973` | `100.0%` (`1,909 MB`, `42.6s`) | **`100.0%` (`6/6`)** | **`50.5 MB`** (`38×` less) | **`7.8s`** (`5.5×` faster) | `1.13 MB` |
+| **`512K`** | `~524K` | *Exceeds `128K` (~`8.4 GB` KV)* | **`100.0%` (`6/6`)** | **`50.2 MB`** | **`7.6s`** | `1.93 MB` |
+| **`1M`** | `~1.05M` | *Exceeds `128K` (~`16.8 GB` KV)* | **`100.0%` (`6/6`)** | **`49.9 MB`** | **`7.0s`** | `2.93 MB` |
+| **`4M`** | **`~4.19M`** | *Exceeds `128K` (~`67.1 GB` KV)* | **`100.0%` (`6/6`)** | **`50.1 MB`** (`1,340×` less) | **`6.8s`** | **`8.86 MB`** |
+
+### Standard Long-Context Benchmarks: `google/gemma-4-E4B-it` (`128K` Full KV vs. Rust `CogCache`)
 
 Measured end-to-end with [examples/vllm_agent.py](examples/vllm_agent.py) + CPU Q4 ONNX `EmbeddingGemma-2` (`0 MB` embedder VRAM, zero PyTorch):
 

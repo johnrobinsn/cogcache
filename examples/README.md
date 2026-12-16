@@ -5,6 +5,7 @@ Runnable end-to-end examples showing how to wire the native Rust **`cogcache`** 
 | File | Stack | What it shows |
 | :--- | :--- | :--- |
 | [vllm_agent.py](vllm_agent.py) | Python (stdlib `urllib` + Rust `cogcache`, zero PyTorch) | Full multi-turn OpenAI tool-calling loop (`l3_search` + `l3_read_neighbors` + pinned L2 timeline) over an ephemeral `:memory:` store against any OpenAI-compatible server (`vLLM`, `llama-server`, etc.) |
+| [benchmark_4m.py](benchmark_4m.py) | Python (stdlib `urllib` + Rust `cogcache`, zero PyTorch) | Progressive **`32K → 115K → 512K → 1M → 4M`** live scaling benchmark comparing native Full KV (up to `128K` ceiling) against Rust `CogCache` on 6 superseded, 2-hop, mid-stream, and zero-overlap semantic tasks (plus `--no-llm` CPU-only mode) |
 | [c_smoke.c](c_smoke.c) | Pure C11 (`cogcache.h` + `libcogcache_ffi`, zero Python) | In-memory L2 + L3 ingestion, CPU ONNX hybrid search, neighbor expansion, FIFO eviction, and portable byte-snapshot serialization |
 
 ---
@@ -63,7 +64,35 @@ Expected output (verified live on `google/gemma-4-E4B-it` with CPU Q4 ONNX embed
 
 ---
 
-## 2. Measured Performance: Full KV vs. Rust `CogCache` (`0 MB` Embedder VRAM)
+## 2. Scaling to 4M Tokens vs. Full KV (`benchmark_4m.py`)
+
+To demonstrate **`O(1)` GPU KV-cache scaling far beyond a model's physical context limit**, [benchmark_4m.py](benchmark_4m.py) generates a deterministic operations + memo stream from **`32K` up to `4,194,566` real tokens** (`~1.72 chars/tok`, calibrated on `Gemma 4 E4B`'s tokenizer) with 6 buried tasks: 3-revision superseded config, split-chunk superseded policy, two 2-hop entity/incident lookups, a 47%-depth mid-stream needle, and a zero-lexical-overlap semantic needle (`sqlite-vec`). Bulk telemetry logs are indexed in `zlib` + FTS5 while all narrative `[MEMO]`/`[DECISION]`/`[POSTMORTEM]` entries (hundreds of distractors + needles) are also dense-embedded via CPU ONNX `EmbeddingGemma-2` (`0 MB` GPU VRAM).
+
+```bash
+# Live Full KV (up to 128K ceiling) vs. Rust CogCache (32K -> 4M) on Gemma 4 E4B:
+python3 examples/benchmark_4m.py --base-url http://127.0.0.1:8199 --model gemma4-e4b
+
+# Or run CPU-only Rust storage & search scaling (no GPU / LLM server needed):
+python3 examples/benchmark_4m.py --no-llm
+```
+
+### Live Measured Results (`google/gemma-4-E4B-it`, `vLLM` with CUDA graphs, `max_model_len=131,072`)
+
+| Context Scale | Real Tokens | `Gemma 4 E4B` **Full KV** Acc | `Gemma 4 E4B` **Full KV** VRAM & Latency | **Rust `CogCache`** Acc | **Rust `CogCache`** KV VRAM | **Rust `CogCache`** Query Latency (6 Qs) | Host `:memory:` RAM & Ingest |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| **`32K`** | `32,748` | `83.3%` (`5/6`) | `561.9 MB` (`10.7s`) | **`100.0%` (`6/6`)** | **`49.9 MB`** (`11.3×` less) | **`6.3s`** (`1.7×` faster) | `0.96 MB` (`4.5s`) |
+| **`115K`** | `114,973` | `100.0%` (`6/6`) | `1,909.2 MB` (`42.6s`) | **`100.0%` (`6/6`)** | **`50.5 MB`** (`37.8×` less) | **`7.8s`** (**`5.5×` faster**) | `1.13 MB` (`13.1s`) |
+| **`512K`** | `~524,325` | *Exceeds `128K` limit* | *~`8.4 GB` theoretical KV* | **`100.0%` (`6/6`)** | **`50.2 MB`** | **`7.6s`** | `1.93 MB` (`20.9s`) |
+| **`1M`** | `~1,048,588` | *Exceeds `128K` limit* | *~`16.8 GB` theoretical KV* | **`100.0%` (`6/6`)** | **`49.9 MB`** | **`7.0s`** | `2.93 MB` (`21.5s`) |
+| **`4M`** | **`~4,194,566`** | *Exceeds `128K` limit* | *~`67.1 GB` theoretical KV*\* | **`100.0%` (`6/6`)** | **`50.1 MB`** (**`1,340×` less**) | **`6.8s`** (`42.8 ms` search) | **`8.86 MB`** (`20.5s`) |
+
+*\*`67.1 GB` is for `Gemma 4 E4B`'s heavily KV-shared architecture (only 4 full-attention layers, `16 KiB/tok` BF16). On a standard full-attention 3B–8B model (`176 KiB/tok`), `4M` tokens of BF16 KV cache exceeds `700 GB`.*
+
+Notice the flat **`O(1)` curve** across a **`128×`** increase in context length (`32K → 4.19M`): GPU KV VRAM stays pinned at **`~50 MB`**, end-to-end query time stays pinned at **`6.3–7.8s`** (`5.5×` faster than `115K` Full KV), and the entire `4.19M`-token searchable archive lives in **`8.86 MB` of host `:memory:` SQLite RAM**.
+
+---
+
+## 3. Measured Performance on Standard Long-Context Benchmarks (`0 MB` Embedder VRAM)
 
 ### Headline Public Model: `google/gemma-4-E4B-it` (`128K` Full KV vs. Rust `CogCache` + CPU Q4 ONNX)
 
@@ -94,7 +123,7 @@ Models with stronger multi-step tool-calling discipline close even the `LoCoMo` 
 
 ---
 
-## 3. Pure C11 Example (Zero Python — `c_smoke.c`)
+## 4. Pure C11 Example (Zero Python — `c_smoke.c`)
 
 ```bash
 cargo build --release -p cogcache-ffi
