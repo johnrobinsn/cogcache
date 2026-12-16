@@ -109,6 +109,31 @@ Evaluated end-to-end using [vllm_agent.py](vllm_agent.py) + the native Rust `cog
 
 **Key takeaway on `Gemma 4 E4B`:** Even against a strong native `128K` Full KV baseline (`78.6%`), Rust `CogCache` lifts accuracy by **`+7.0` points (`85.6%`)** while cutting KV-cache memory by **`4.6×–88.8×`** (`22–87 MB` vs. `368–1,981 MB`). On `LoCoMo-MC10`, `Gemma 4 E4B` is slightly conservative on multi-hop follow-up tool calls (`multi_hop=65%` vs. Full KV `90%`, `-2 pts` overall), while crushing adversarial (`85%` vs `60%`) and temporal (`55%` vs `45%`) questions.
 
+### Large-Codebase Benchmarks: `LongCodeQA` (`32K → 1M`) & `RepoQA` (6 Languages) on `google/gemma-4-E4B-it`
+
+Replacing the L2 timeline with a zero-LLM-cost **L2 Repo Map** (file paths, `cid` ranges, and top-level `def`/`class`/`fn`/`struct`/`func` symbols extracted on ingest) turns `CogCache` into a self-contained semantic + lexical codebase memory engine:
+
+#### `LongCodeQA` (`Steefano/LCB`, `n=150` real GitHub repo MCQs across 13 open-source repos)
+
+| Repo Scale (`n=25` each) | Real Repos | No-Context Control | `Gemma 4 E4B` **Full KV (`128K`)** | **Rust `CogCache` + L2 Repo Map** | Full KV VRAM | `CogCache` KV VRAM | Host RAM |
+| :--- | :--- | :---: | :---: | :---: | :---: | :---: | :---: |
+| **`32K`** (`27K` tok) | `decorator` | `40.0%` | `44.0%` (`86s`) | **`56.0%` (+12.0)** | `478.6 MB` | **`78.5 MB`** (`6.1×` less) | `1.05 MB` |
+| **`64K`** (`57K` tok) | `h11`, `toolbelt`, `requests-oauthlib` | `28.0%` | `44.0%` (`147s`) | **`64.0%` (+20.0)** | `975.0 MB` | **`95.6 MB`** (`10.2×` less) | `1.17 MB` |
+| **`128K`** (`100K` tok) | `tomlkit`, `pyyaml` | `48.0%` | `60.0%` (`171s`) | **`76.0%` (+16.0)** | `1,670.2 MB` | **`101.5 MB`** (`16.5×` less) | `1.25 MB` |
+| **`256K`** | `click`, `oauthlib`, `distlib` | `52.0%` | *OOC (`>128K`, ~`3.9 GB`)* | **`64.0%`** | *~`3.9 GB`* | **`109.3 MB`** | `1.86 MB` |
+| **`512K`** | `alembic`, `psycopg2` | `52.0%` | *OOC (`>128K`, ~`7.4 GB`)* | **`72.0%`** | *~`7.4 GB`* | **`106.5 MB`** | `3.43 MB` |
+| **`1M`** | `RapidFuzz`, `PyOxidizer` | `44.0%` | *OOC (`>128K`, ~`14.6 GB`)* | **`76.0%` (+32 over NoCtx)** | *~`14.6 GB`* | **`108.3 MB`** (`135×` less) | **`5.26 MB`** |
+| **`32K–128K` Mean (`n=75`)** | 6 repos | `38.7%` | **`49.3%`** (`403s`) | **`65.3%` (+16.0 pts!)** (`318s`) | `1,041 MB` | **`91.9 MB`** (`11.3×` less) | `1.16 MB` |
+
+#### `RepoQA` — Identifier-Free Searching Needle Function (`6` languages: Python, C++, Java, TypeScript, Rust, Go)
+
+| Tier (`n=30` SNF tasks each) | Real Repos | `Gemma 4 E4B` **Full KV (`128K`)** | **Rust `CogCache` (CPU ONNX `sqlite-vec`)** | KV Savings |
+| :--- | :--- | :---: | :---: | :---: |
+| **Fits `128K` (`75K–270K` chars)** | `marshmallow`, `uvw`, `retrofit`, `express`, `tokio-rs/tracing`, `nsq` | `73.3%` fn / `76.7%` file (`883 MB` KV) | **`90.0%` fn (`+16.7`) / `96.7%` file (`+20.0`)** (`82 MB` KV, `1.17 MB` RAM) | **`10.8×`** |
+| **Exceeds `128K` (`407K–757K` chars)** | `poetry`, `polybar`, `gctoolkit`, `openai-node`, `helix`, `frp` | *OOC (`>128K` ceiling)* | **`63.3%` fn / `83.3%` file** (`98 MB` KV, `1.67 MB` RAM) | **∞** |
+
+*(Note: 100% dense CPU ONNX indexing of a full `1M`-token repo is a one-time ~10–13 min ingest cost per repo on CPU with `0 MB` GPU VRAM, amortized across queries and checkpointable via `snapshot_bytes()`; selective embedding or an ONNX GPU/CoreML EP reduces this to seconds.)*
+
 ### Reference: `Qwen3.5-4B` & `CogCore-Qwen3.5-4B-v91` (`256K` Full KV vs. `CogCache` Tools)
 
 Models with stronger multi-step tool-calling discipline close even the `LoCoMo` multi-hop gap and rescue hybrid linear-attention models from `256K` Full KV collapse:
