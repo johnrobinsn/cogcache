@@ -235,4 +235,102 @@ mod tests {
         assert!(st.avg_ingest_ms >= 0.0);
         assert!(st.avg_search_ms >= 0.0);
     }
+
+    #[test]
+    fn test_pr_review_fixes_whitespace_pin_promotion_ref_prefix_scale_and_defaults() {
+        // 1. Default derives for downstream Rust callers
+        let def_stats = StoreStats::default();
+        assert_eq!(def_stats.l3_chunks, 0);
+        let def_l2 = L2Thread::default();
+        assert!(def_l2.slug.is_empty());
+
+        // 2. Trailing whitespace hashes identically to trimmed text
+        assert_eq!(
+            text::normalize_content_hash("foo bar"),
+            text::normalize_content_hash("  foo   bar \n\t ")
+        );
+
+        // 3. Re-ingesting duplicate with pinned=true promotes existing chunk so FIFO cannot evict it
+        let mut cfg = CogCacheConfig::default();
+        cfg.dedup_chunks = true;
+        cfg.l3_max_mb = 0.08;
+        cfg.l3_high_watermark = 1.01;
+        cfg.l3_low_watermark = 0.50;
+        let store = CogCacheStore::open_in_memory(cfg, Some(std::sync::Arc::new(DummyEmbedder))).unwrap();
+        assert_eq!(
+            store
+                .ingest_l3_chunks(&[("critical pinned secret alpha_999".to_string(), 0)], "turn:01", "", false, true)
+                .unwrap(),
+            1
+        );
+        // Re-ingest exact same chunk with trailing newline & pinned=true -> dedup skips insert AND promotes pinned=1
+        assert_eq!(
+            store
+                .ingest_l3_chunks(&[("critical pinned secret alpha_999 \n".to_string(), 10)], "turn:02", "", true, true)
+                .unwrap(),
+            0
+        );
+
+        // 4. Push 100 matching chunks under turn:99 (crowding out global top-60!) and verify
+        //    ref_prefix="turn:01" still retrieves turn:01 in bm25, dense, hybrid, AND multihop!
+        store
+            .ingest_l3_chunks(
+                &[("VAR target_alpha = link_beta_01 shared_query_needle".to_string(), 20)],
+                "turn:01",
+                "",
+                true,
+                true,
+            )
+            .unwrap();
+        let mut crowd = Vec::new();
+        for i in 0..100 {
+            crowd.push((
+                format!("shared_query_needle link_beta_01 crowd_entry_{i:04} extra_token_{i}"),
+                (100 + i * 10) as i64,
+            ));
+        }
+        store.ingest_l3_chunks(&crowd, "turn:99", "", false, true).unwrap();
+
+        for mode in ["bm25", "dense", "hybrid"] {
+            let scoped = store
+                .l3_search_opts("shared_query_needle", 5, mode, 200, Some(0.0), Some("turn:01"))
+                .unwrap();
+            assert!(
+                !scoped.is_empty(),
+                "ref_prefix='turn:01' returned 0 hits in mode={mode} when >60 later chunks matched"
+            );
+            assert!(
+                scoped.iter().all(|h| h.r#ref.starts_with("turn:01")),
+                "ref_prefix leaked in mode={mode}"
+            );
+        }
+
+        // Multihop must also strictly obey ref_prefix="turn:01" (never pull link_beta_01 from turn:99)
+        let spans = store
+            .search_adaptive_opts(
+                "target_alpha shared_query_needle",
+                "hybrid",
+                Some(4),
+                Some(0),
+                Some(4000),
+                Some(false),
+                true,
+                Some(0.0),
+                Some("turn:01"),
+            )
+            .unwrap();
+        assert!(!spans.is_empty());
+        assert!(
+            spans.iter().all(|s| s.r#ref.starts_with("turn:01")),
+            "multihop leaked unrelated ref: {:?}",
+            spans
+        );
+
+        // FIFO eviction must preserve the promoted pinned chunk
+        let _ = store.evict_fifo_if_needed(50).unwrap();
+        let still_there = store
+            .l3_search_opts("critical pinned secret alpha_999", 3, "bm25", 200, None, Some("turn:01"))
+            .unwrap();
+        assert!(!still_there.is_empty(), "promoted pinned chunk was evicted!");
+    }
 }

@@ -43,13 +43,13 @@ pub fn is_log_boilerplate(text: &str) -> bool {
     LOG_BOILERPLATE_RE.is_match(text) && !text.contains("FATAL") && !text.contains("ERROR")
 }
 
-/// Deterministic 128-bit normalized content hash (double FNV-1a over whitespace-collapsed text).
+/// Deterministic 128-bit normalized content hash (double FNV-1a over trimmed, whitespace-collapsed text).
 /// Used for zero-dependency L3 chunk deduplication.
 pub fn normalize_content_hash(text: &str) -> String {
     let mut h1: u64 = 0xcbf29ce484222325;
     let mut h2: u64 = 0x84222325cbf29ce4;
     let mut prev_ws = true;
-    for b in text.bytes() {
+    for b in text.trim().bytes() {
         let is_ws = b.is_ascii_whitespace();
         let nb = if is_ws {
             if prev_ws {
