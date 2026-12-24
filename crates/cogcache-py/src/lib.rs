@@ -68,7 +68,7 @@ pub struct PyCogCache {
 #[pymethods]
 impl PyCogCache {
     #[new]
-    #[pyo3(signature = (db_path=None, embedder=None, l3_max_mb=64.0, l3_high_watermark=1.10, l3_low_watermark=0.95, chunk_chars=380, chunk_overlap_chars=40, enable_bg_eviction=false, dense_dim=768))]
+    #[pyo3(signature = (db_path=None, embedder=None, l3_max_mb=64.0, l3_high_watermark=1.10, l3_low_watermark=0.95, chunk_chars=380, chunk_overlap_chars=40, enable_bg_eviction=false, dense_dim=768, dedup_chunks=true, recency_weight=0.0, wal_checkpoint_every=64))]
     #[allow(clippy::too_many_arguments)]
     fn new(
         db_path: Option<String>,
@@ -80,6 +80,9 @@ impl PyCogCache {
         chunk_overlap_chars: usize,
         enable_bg_eviction: bool,
         dense_dim: usize,
+        dedup_chunks: bool,
+        recency_weight: f64,
+        wal_checkpoint_every: usize,
     ) -> PyResult<Self> {
         let mut cfg = CogCacheConfig::default();
         cfg.l3_max_mb = l3_max_mb;
@@ -89,6 +92,9 @@ impl PyCogCache {
         cfg.chunk_overlap_chars = chunk_overlap_chars;
         cfg.enable_bg_eviction = enable_bg_eviction;
         cfg.dense_dim = dense_dim;
+        cfg.dedup_chunks = dedup_chunks;
+        cfg.recency_weight = recency_weight;
+        cfg.wal_checkpoint_every = wal_checkpoint_every;
         let p = db_path.map(PathBuf::from);
         let emb = embedder.map(|e| Arc::clone(&e.inner));
         let store = CogCacheStore::open(p.as_deref(), cfg, emb).map_err(to_py_err)?;
@@ -131,13 +137,51 @@ impl PyCogCache {
             .map_err(to_py_err)
     }
 
-    fn render_l1_directory(&self) -> PyResult<String> {
-        self.store.render_l1_directory().map_err(to_py_err)
+    fn get_l2_thread<'py>(&self, py: Python<'py>, slug: &str) -> PyResult<Option<Bound<'py, PyDict>>> {
+        let opt = self.store.get_l2_thread(slug).map_err(to_py_err)?;
+        match opt {
+            None => Ok(None),
+            Some(h) => {
+                let d = PyDict::new(py);
+                d.set_item("slug", h.slug)?;
+                d.set_item("title", h.title)?;
+                d.set_item("status", h.status)?;
+                d.set_item("priority", h.priority)?;
+                d.set_item("constraints", h.constraints)?;
+                d.set_item("body", h.body)?;
+                d.set_item("updated_seq", h.updated_seq)?;
+                Ok(Some(d))
+            }
+        }
     }
 
-    #[pyo3(signature = (query, limit=6))]
-    fn search_l2<'py>(&self, py: Python<'py>, query: &str, limit: usize) -> PyResult<Bound<'py, PyList>> {
-        let hits = self.store.search_l2(query, limit).map_err(to_py_err)?;
+    fn set_l2_status(&self, slug: &str, status: &str) -> PyResult<bool> {
+        self.store.set_l2_status(slug, status).map_err(to_py_err)
+    }
+
+    fn delete_l2_thread(&self, slug: &str) -> PyResult<bool> {
+        self.store.delete_l2_thread(slug).map_err(to_py_err)
+    }
+
+    #[pyo3(signature = (active_only=true, max_threads=None))]
+    fn render_l1_directory(&self, active_only: bool, max_threads: Option<usize>) -> PyResult<String> {
+        self.store
+            .render_l1_directory_filtered(active_only, max_threads)
+            .map_err(to_py_err)
+    }
+
+    #[pyo3(signature = (query, limit=6, active_only=false))]
+    fn search_l2<'py>(
+        &self,
+        py: Python<'py>,
+        query: &str,
+        limit: usize,
+        active_only: bool,
+    ) -> PyResult<Bound<'py, PyList>> {
+        let hits = self
+            .store
+            .search_l2_filtered(query, limit, active_only)
+            .map_err(to_py_err)?;
         let list = PyList::empty(py);
         for h in hits {
             let d = PyDict::new(py);
@@ -147,6 +191,7 @@ impl PyCogCache {
             d.set_item("priority", h.priority)?;
             d.set_item("constraints", h.constraints)?;
             d.set_item("body", h.body)?;
+            d.set_item("updated_seq", h.updated_seq)?;
             list.append(d)?;
         }
         Ok(list)
@@ -186,7 +231,7 @@ impl PyCogCache {
             .map_err(to_py_err)
     }
 
-    #[pyo3(signature = (query, top_k=6, mode="hybrid", snippet_chars=280))]
+    #[pyo3(signature = (query, top_k=6, mode="hybrid", snippet_chars=280, recency_weight=None, ref_prefix=None))]
     fn l3_search<'py>(
         &self,
         py: Python<'py>,
@@ -194,8 +239,13 @@ impl PyCogCache {
         top_k: usize,
         mode: &str,
         snippet_chars: usize,
+        recency_weight: Option<f64>,
+        ref_prefix: Option<&str>,
     ) -> PyResult<Bound<'py, PyList>> {
-        let hits = self.store.l3_search(query, top_k, mode, snippet_chars).map_err(to_py_err)?;
+        let hits = self
+            .store
+            .l3_search_opts(query, top_k, mode, snippet_chars, recency_weight, ref_prefix)
+            .map_err(to_py_err)?;
         let list = PyList::empty(py);
         for h in hits {
             let d = PyDict::new(py);
@@ -238,7 +288,7 @@ impl PyCogCache {
         Ok(d)
     }
 
-    #[pyo3(signature = (query, mode="hybrid", max_anchors=None, neighbor_radius=None, max_chars=None, best_last=None, multihop=false))]
+    #[pyo3(signature = (query, mode="hybrid", max_anchors=None, neighbor_radius=None, max_chars=None, best_last=None, multihop=false, recency_weight=None, ref_prefix=None))]
     #[allow(clippy::too_many_arguments)]
     fn search_adaptive<'py>(
         &self,
@@ -250,10 +300,22 @@ impl PyCogCache {
         max_chars: Option<usize>,
         best_last: Option<bool>,
         multihop: bool,
+        recency_weight: Option<f64>,
+        ref_prefix: Option<&str>,
     ) -> PyResult<Bound<'py, PyList>> {
         let spans = self
             .store
-            .search_adaptive(query, mode, max_anchors, neighbor_radius, max_chars, best_last, multihop)
+            .search_adaptive_opts(
+                query,
+                mode,
+                max_anchors,
+                neighbor_radius,
+                max_chars,
+                best_last,
+                multihop,
+                recency_weight,
+                ref_prefix,
+            )
             .map_err(to_py_err)?;
         let list = PyList::empty(py);
         for s in spans {
@@ -272,6 +334,10 @@ impl PyCogCache {
     #[pyo3(signature = (batch_rows=4000))]
     fn evict_fifo_if_needed(&self, batch_rows: usize) -> PyResult<usize> {
         self.store.evict_fifo_if_needed(batch_rows).map_err(to_py_err)
+    }
+
+    fn checkpoint_wal(&self) -> PyResult<()> {
+        self.store.checkpoint_wal().map_err(to_py_err)
     }
 
     fn set_l3_max_mb(&self, max_mb: f64) {
@@ -304,6 +370,11 @@ impl PyCogCache {
         d.set_item("evicted_rows", s.evicted_rows)?;
         d.set_item("evict_runs", s.evict_runs)?;
         d.set_item("last_vec_query_ms", s.last_vec_query_ms)?;
+        d.set_item("dedup_skipped", s.dedup_skipped)?;
+        d.set_item("search_calls", s.search_calls)?;
+        d.set_item("search_zero_hits", s.search_zero_hits)?;
+        d.set_item("avg_search_ms", s.avg_search_ms)?;
+        d.set_item("avg_ingest_ms", s.avg_ingest_ms)?;
         Ok(d)
     }
 }

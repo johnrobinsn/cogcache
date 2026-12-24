@@ -2,7 +2,7 @@ use crate::embedder::Embedder;
 use crate::error::{CogCacheError, Result};
 use crate::text::{
     extract_content_words, extract_var_links, fine_chunk_text, i8_slice_as_u8, is_log_boilerplate,
-    is_stopword, quantize_int8, query_fusion_weights, safe_fts_or_query,
+    is_stopword, normalize_content_hash, quantize_int8, query_fusion_weights, safe_fts_or_query,
 };
 use flate2::read::ZlibDecoder;
 use flate2::write::ZlibEncoder;
@@ -53,6 +53,9 @@ pub struct CogCacheConfig {
     pub zlib_level: u32,
     pub dense_dim: usize,
     pub salience_gate_logs: bool,
+    pub dedup_chunks: bool,
+    pub recency_weight: f64,
+    pub wal_checkpoint_every: usize,
 }
 
 impl Default for CogCacheConfig {
@@ -75,11 +78,14 @@ impl Default for CogCacheConfig {
             zlib_level: 6,
             dense_dim: 768,
             salience_gate_logs: true,
+            dedup_chunks: true,
+            recency_weight: 0.0,
+            wal_checkpoint_every: 64,
         }
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct L2Thread {
     pub slug: String,
     pub title: String,
@@ -87,6 +93,7 @@ pub struct L2Thread {
     pub priority: String,
     pub constraints: Vec<String>,
     pub body: String,
+    pub updated_seq: i64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -126,7 +133,7 @@ pub struct AdaptiveSpan {
     pub score: f64,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct StoreStats {
     pub is_memory: bool,
     pub l2_threads: usize,
@@ -138,6 +145,25 @@ pub struct StoreStats {
     pub evicted_rows: usize,
     pub evict_runs: usize,
     pub last_vec_query_ms: f64,
+    pub dedup_skipped: usize,
+    pub search_calls: usize,
+    pub search_zero_hits: usize,
+    /// Mean wall-clock milliseconds spent in `score_l3_candidates()` (BM25 + dense RRF + recency/ref_prefix filtering; excludes zlib decompression & span assembly).
+    pub avg_search_ms: f64,
+    pub avg_ingest_ms: f64,
+}
+
+/// Compute an exclusive UTF-8 upper bound string for SQLite B-tree prefix range scans
+/// (`ref >= prefix AND ref < upper`), avoiding `LIKE` wildcard escaping issues.
+fn prefix_upper_bound(prefix: &str) -> Option<String> {
+    let mut chars: Vec<char> = prefix.chars().collect();
+    while let Some(c) = chars.pop() {
+        if let Some(next_c) = char::from_u32((c as u32).saturating_add(1)) {
+            chars.push(next_c);
+            return Some(chars.into_iter().collect());
+        }
+    }
+    None
 }
 
 fn zlib_compress(text: &str, level: u32) -> Result<Vec<u8>> {
@@ -165,6 +191,12 @@ struct InnerState {
     evicted_rows: usize,
     evict_runs: usize,
     last_vec_query_ms: f64,
+    dedup_skipped: usize,
+    ingest_calls: usize,
+    total_ingest_ms: f64,
+    search_calls: usize,
+    search_zero_hits: usize,
+    total_search_ms: f64,
 }
 
 impl InnerState {
@@ -199,7 +231,9 @@ impl InnerState {
                 thread_id TEXT NOT NULL DEFAULT '',
                 seq_pos INTEGER NOT NULL,
                 pinned INTEGER NOT NULL DEFAULT 0,
-                text_z BLOB NOT NULL
+                text_z BLOB NOT NULL,
+                content_hash TEXT NOT NULL DEFAULT '',
+                last_seen_seq INTEGER NOT NULL DEFAULT 0
             );
             CREATE VIRTUAL TABLE IF NOT EXISTS l3_fts USING fts5(
                 ref,
@@ -215,6 +249,30 @@ impl InnerState {
             "#
         );
         conn.execute_batch(&schema)?;
+        Self::migrate_v03_schema(conn)?;
+        Ok(())
+    }
+
+    /// Idempotently add v0.3 columns and indexes (`content_hash`, `last_seen_seq`,
+    /// `idx_l3_content_hash`, `idx_l3_ref`) on both fresh opens and restored pre-v0.3 snapshots.
+    fn migrate_v03_schema(conn: &Connection) -> Result<()> {
+        let existing_cols: HashSet<String> = {
+            let mut stmt = conn.prepare("PRAGMA table_info(l3_chunks)")?;
+            let rows = stmt.query_map([], |r| r.get::<_, String>(1))?;
+            rows.filter_map(|r| r.ok()).collect()
+        };
+        if !existing_cols.contains("content_hash") {
+            conn.execute_batch("ALTER TABLE l3_chunks ADD COLUMN content_hash TEXT NOT NULL DEFAULT '';")?;
+        }
+        if !existing_cols.contains("last_seen_seq") {
+            conn.execute_batch("ALTER TABLE l3_chunks ADD COLUMN last_seen_seq INTEGER NOT NULL DEFAULT 0;")?;
+        }
+        conn.execute_batch(
+            r#"
+            CREATE INDEX IF NOT EXISTS idx_l3_content_hash ON l3_chunks(content_hash) WHERE content_hash != '';
+            CREATE INDEX IF NOT EXISTS idx_l3_ref ON l3_chunks(ref);
+            "#,
+        )?;
         Ok(())
     }
 
@@ -348,10 +406,33 @@ impl InnerState {
         Ok(out)
     }
 
-    fn bm25_cids(&self, terms: &[String], limit: usize) -> Vec<i64> {
+    fn bm25_cids(&self, terms: &[String], limit: usize, ref_prefix: Option<&str>) -> Vec<i64> {
         let q = safe_fts_or_query(terms, Some(&self.df), 20);
         if q.is_empty() {
             return Vec::new();
+        }
+        let pfx_clean = ref_prefix.map(|s| s.trim()).filter(|s| !s.is_empty());
+        if let Some(pfx) = pfx_clean {
+            if let Some(upper) = prefix_upper_bound(pfx) {
+                let Ok(mut stmt) = self.conn.prepare(
+                    "SELECT l3_fts.rowid FROM l3_fts JOIN l3_chunks c ON c.cid = l3_fts.rowid WHERE l3_fts MATCH ?1 AND c.ref >= ?2 AND c.ref < ?3 ORDER BY bm25(l3_fts) ASC LIMIT ?4",
+                ) else {
+                    return Vec::new();
+                };
+                let Ok(rows) = stmt.query_map(params![q, pfx, upper, limit as i64], |r| r.get::<_, i64>(0)) else {
+                    return Vec::new();
+                };
+                return rows.filter_map(|r| r.ok()).collect();
+            }
+            let Ok(mut stmt) = self.conn.prepare(
+                "SELECT l3_fts.rowid FROM l3_fts JOIN l3_chunks c ON c.cid = l3_fts.rowid WHERE l3_fts MATCH ?1 AND substr(c.ref, 1, ?2) = ?3 ORDER BY bm25(l3_fts) ASC LIMIT ?4",
+            ) else {
+                return Vec::new();
+            };
+            let Ok(rows) = stmt.query_map(params![q, pfx.chars().count() as i64, pfx, limit as i64], |r| r.get::<_, i64>(0)) else {
+                return Vec::new();
+            };
+            return rows.filter_map(|r| r.ok()).collect();
         }
         let Ok(mut stmt) = self
             .conn
@@ -408,6 +489,12 @@ impl CogCacheStore {
             evicted_rows: 0,
             evict_runs: 0,
             last_vec_query_ms: 0.0,
+            dedup_skipped: 0,
+            ingest_calls: 0,
+            total_ingest_ms: 0.0,
+            search_calls: 0,
+            search_zero_hits: 0,
+            total_search_ms: 0.0,
         };
         state.refresh_counters_from_db()?;
         let inner = Arc::new(Mutex::new(state));
@@ -476,8 +563,9 @@ impl CogCacheStore {
                 )));
             }
         }
-        // Re-ensure pragmas after deserialize
+        // Re-ensure pragmas and v0.3 columns + indexes after deserialize
         let _ = conn.execute_batch("PRAGMA temp_store = MEMORY; PRAGMA cache_size = -16384;");
+        InnerState::migrate_v03_schema(&conn)?;
         let mut state = InnerState {
             conn,
             db_path: None,
@@ -490,6 +578,12 @@ impl CogCacheStore {
             evicted_rows: 0,
             evict_runs: 0,
             last_vec_query_ms: 0.0,
+            dedup_skipped: 0,
+            ingest_calls: 0,
+            total_ingest_ms: 0.0,
+            search_calls: 0,
+            search_zero_hits: 0,
+            total_search_ms: 0.0,
         };
         state.refresh_counters_from_db()?;
         Ok(Self {
@@ -536,6 +630,16 @@ impl CogCacheStore {
         let l2_cnt: i64 = g
             .conn
             .query_row("SELECT COUNT(*) FROM l2_threads", [], |r| r.get(0))?;
+        let avg_search_ms = if g.search_calls > 0 {
+            (g.total_search_ms / (g.search_calls as f64) * 1000.0).round() / 1000.0
+        } else {
+            0.0
+        };
+        let avg_ingest_ms = if g.ingest_calls > 0 {
+            (g.total_ingest_ms / (g.ingest_calls as f64) * 1000.0).round() / 1000.0
+        } else {
+            0.0
+        };
         Ok(StoreStats {
             is_memory: g.is_memory,
             l2_threads: l2_cnt.max(0) as usize,
@@ -547,6 +651,11 @@ impl CogCacheStore {
             evicted_rows: g.evicted_rows,
             evict_runs: g.evict_runs,
             last_vec_query_ms: g.last_vec_query_ms,
+            dedup_skipped: g.dedup_skipped,
+            search_calls: g.search_calls,
+            search_zero_hits: g.search_zero_hits,
+            avg_search_ms,
+            avg_ingest_ms,
         })
     }
 
@@ -594,11 +703,81 @@ impl CogCacheStore {
         Ok(())
     }
 
-    pub fn render_l1_directory(&self) -> Result<String> {
+    pub fn get_l2_thread(&self, slug: &str) -> Result<Option<L2Thread>> {
         let g = self.inner.lock().unwrap();
         let mut stmt = g.conn.prepare(
-            "SELECT slug, title, status, priority, constraints_json FROM l2_threads ORDER BY priority ASC, slug ASC",
+            "SELECT slug, title, status, priority, constraints_json, body_z, updated_seq FROM l2_threads WHERE slug = ?1",
         )?;
+        let mut rows = stmt.query_map(params![slug], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, String>(3)?,
+                r.get::<_, String>(4)?,
+                r.get::<_, Vec<u8>>(5)?,
+                r.get::<_, i64>(6)?,
+            ))
+        })?;
+        if let Some(row) = rows.next() {
+            let (slug, title, status, priority, c_json, body_z, updated_seq) = row?;
+            return Ok(Some(L2Thread {
+                slug,
+                title,
+                status,
+                priority,
+                constraints: serde_json::from_str(&c_json).unwrap_or_default(),
+                body: zlib_decompress(&body_z)?,
+                updated_seq,
+            }));
+        }
+        Ok(None)
+    }
+
+    pub fn set_l2_status(&self, slug: &str, status: &str) -> Result<bool> {
+        let g = self.inner.lock().unwrap();
+        let changed = g.conn.execute(
+            "UPDATE l2_threads SET status = ?1 WHERE slug = ?2",
+            params![status, slug],
+        )?;
+        Ok(changed > 0)
+    }
+
+    pub fn delete_l2_thread(&self, slug: &str) -> Result<bool> {
+        let mut g = self.inner.lock().unwrap();
+        let tx = g.conn.transaction()?;
+        let rowid_opt: Option<i64> = tx
+            .query_row(
+                "SELECT rowid FROM l2_threads WHERE slug = ?1",
+                params![slug],
+                |r| r.get(0),
+            )
+            .ok();
+        let Some(rowid) = rowid_opt else {
+            return Ok(false);
+        };
+        tx.execute("DELETE FROM l2_fts WHERE rowid = ?1", params![rowid])?;
+        tx.execute("DELETE FROM l2_threads WHERE slug = ?1", params![slug])?;
+        tx.commit()?;
+        Ok(true)
+    }
+
+    pub fn render_l1_directory(&self) -> Result<String> {
+        self.render_l1_directory_filtered(true, None)
+    }
+
+    pub fn render_l1_directory_filtered(
+        &self,
+        active_only: bool,
+        max_threads: Option<usize>,
+    ) -> Result<String> {
+        let g = self.inner.lock().unwrap();
+        let sql = if active_only {
+            "SELECT slug, title, status, priority, constraints_json FROM l2_threads WHERE lower(status) NOT IN ('archived', 'superseded') ORDER BY priority ASC, updated_seq DESC, slug ASC"
+        } else {
+            "SELECT slug, title, status, priority, constraints_json FROM l2_threads ORDER BY priority ASC, updated_seq DESC, slug ASC"
+        };
+        let mut stmt = g.conn.prepare(sql)?;
         let rows = stmt.query_map([], |r| {
             Ok((
                 r.get::<_, String>(0)?,
@@ -609,7 +788,8 @@ impl CogCacheStore {
             ))
         })?;
         let mut lines = vec!["## Active Thread Directory".to_string()];
-        for row in rows {
+        let cap = max_threads.unwrap_or(usize::MAX);
+        for row in rows.take(cap) {
             let (slug, title, status, priority, c_json) = row?;
             let cons: Vec<String> = serde_json::from_str(&c_json).unwrap_or_default();
             let c_str = if cons.is_empty() {
@@ -626,21 +806,40 @@ impl CogCacheStore {
     }
 
     pub fn search_l2(&self, query: &str, limit: usize) -> Result<Vec<L2Thread>> {
+        self.search_l2_filtered(query, limit, false)
+    }
+
+    pub fn search_l2_filtered(
+        &self,
+        query: &str,
+        limit: usize,
+        active_only: bool,
+    ) -> Result<Vec<L2Thread>> {
         let q = safe_fts_or_query(&extract_content_words(query), None, 16);
         if q.is_empty() {
             return Ok(Vec::new());
         }
         let g = self.inner.lock().unwrap();
-        let mut stmt = g.conn.prepare(
+        let sql = if active_only {
             r#"
-            SELECT t.slug, t.title, t.status, t.priority, t.constraints_json, t.body_z
+            SELECT t.slug, t.title, t.status, t.priority, t.constraints_json, t.body_z, t.updated_seq
+            FROM l2_fts
+            JOIN l2_threads t ON t.rowid = l2_fts.rowid
+            WHERE l2_fts MATCH ?1 AND lower(t.status) NOT IN ('archived', 'superseded')
+            ORDER BY bm25(l2_fts) ASC
+            LIMIT ?2
+            "#
+        } else {
+            r#"
+            SELECT t.slug, t.title, t.status, t.priority, t.constraints_json, t.body_z, t.updated_seq
             FROM l2_fts
             JOIN l2_threads t ON t.rowid = l2_fts.rowid
             WHERE l2_fts MATCH ?1
             ORDER BY bm25(l2_fts) ASC
             LIMIT ?2
-            "#,
-        )?;
+            "#
+        };
+        let mut stmt = g.conn.prepare(sql)?;
         let rows = stmt.query_map(params![q, limit as i64], |r| {
             Ok((
                 r.get::<_, String>(0)?,
@@ -649,11 +848,12 @@ impl CogCacheStore {
                 r.get::<_, String>(3)?,
                 r.get::<_, String>(4)?,
                 r.get::<_, Vec<u8>>(5)?,
+                r.get::<_, i64>(6)?,
             ))
         })?;
         let mut out = Vec::new();
         for row in rows {
-            let (slug, title, status, priority, c_json, body_z) = row?;
+            let (slug, title, status, priority, c_json, body_z, updated_seq) = row?;
             out.push(L2Thread {
                 slug,
                 title,
@@ -661,6 +861,7 @@ impl CogCacheStore {
                 priority,
                 constraints: serde_json::from_str(&c_json).unwrap_or_default(),
                 body: zlib_decompress(&body_z)?,
+                updated_seq,
             });
         }
         Ok(out)
@@ -783,24 +984,106 @@ impl CogCacheStore {
         if chunks.is_empty() {
             return Ok(0);
         }
+        let t0 = Instant::now();
 
-        let (salience_gate, dense_dim, zlevel) = {
+        let (salience_gate, dense_dim, zlevel, dedup_enabled, wal_every) = {
             let g = self.inner.lock().unwrap();
-            (g.cfg.salience_gate_logs, g.cfg.dense_dim, g.cfg.zlib_level)
+            (
+                g.cfg.salience_gate_logs,
+                g.cfg.dense_dim,
+                g.cfg.zlib_level,
+                g.cfg.dedup_chunks,
+                g.cfg.wal_checkpoint_every,
+            )
         };
 
-        // Run CPU ONNX embedding outside SQLite lock so queries aren't blocked.
+        // Step 1: Content-hash deduplication BEFORE ONNX embedding (skips redundant CPU work + storage).
+        let mut filtered: Vec<(&str, i64, String)> = Vec::with_capacity(chunks.len());
+        let mut dup_existing_cids: Vec<i64> = Vec::new();
+        let mut skipped_count = 0usize;
+
+        if dedup_enabled {
+            let mut batch_hashes: HashSet<String> = HashSet::with_capacity(chunks.len());
+            let mut candidate_hashes: Vec<(usize, String)> = Vec::with_capacity(chunks.len());
+            for (i, (txt, _)) in chunks.iter().enumerate() {
+                let h = normalize_content_hash(txt);
+                if !batch_hashes.insert(h.clone()) {
+                    skipped_count += 1;
+                    continue;
+                }
+                candidate_hashes.push((i, h));
+            }
+            let existing_map: HashMap<String, i64> = {
+                let g = self.inner.lock().unwrap();
+                let mut found = HashMap::new();
+                for chunk_slice in candidate_hashes.chunks(400) {
+                    let placeholders = vec!["?"; chunk_slice.len()].join(",");
+                    let sql = format!(
+                        "SELECT content_hash, cid FROM l3_chunks WHERE content_hash IN ({})",
+                        placeholders
+                    );
+                    if let Ok(mut stmt) = g.conn.prepare(&sql) {
+                        let params_iter = chunk_slice.iter().map(|(_, h)| h.as_str());
+                        if let Ok(rows) = stmt.query_map(rusqlite::params_from_iter(params_iter), |r| {
+                            Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?))
+                        }) {
+                            for row in rows.flatten() {
+                                found.insert(row.0, row.1);
+                            }
+                        }
+                    }
+                }
+                found
+            };
+            for (orig_i, h) in candidate_hashes {
+                if let Some(&cid) = existing_map.get(&h) {
+                    dup_existing_cids.push(cid);
+                    skipped_count += 1;
+                } else {
+                    let (ref txt, pos) = chunks[orig_i];
+                    filtered.push((txt.as_str(), pos, h));
+                }
+            }
+        } else {
+            for (txt, pos) in chunks {
+                filtered.push((txt.as_str(), *pos, normalize_content_hash(txt)));
+            }
+        }
+
+        let pin_i = if pinned { 1i64 } else { 0i64 };
+        if filtered.is_empty() {
+            let mut g = self.inner.lock().unwrap();
+            let touch_seq = (g.next_cid - 1).max(1);
+            if !dup_existing_cids.is_empty() {
+                let tx = g.conn.transaction()?;
+                {
+                    let mut st_u = tx.prepare_cached(
+                        "UPDATE l3_chunks SET last_seen_seq = ?1, pinned = MAX(pinned, ?2) WHERE cid = ?3",
+                    )?;
+                    for cid in &dup_existing_cids {
+                        st_u.execute(params![touch_seq, pin_i, *cid])?;
+                    }
+                }
+                tx.commit()?;
+            }
+            g.dedup_skipped += skipped_count;
+            g.ingest_calls += 1;
+            g.total_ingest_ms += t0.elapsed().as_secs_f64() * 1000.0;
+            return Ok(0);
+        }
+
+        // Step 2: Run CPU ONNX embedding outside SQLite lock so queries aren't blocked.
         let mut dense_map: HashMap<usize, Vec<i8>> = HashMap::new();
         if embed_dense {
             if let Some(ref emb) = self.embedder {
                 let mut dense_indices = Vec::new();
                 let mut dense_texts: Vec<&str> = Vec::new();
-                for (i, (txt, _)) in chunks.iter().enumerate() {
+                for (i, (txt, _, _)) in filtered.iter().enumerate() {
                     if salience_gate && is_log_boilerplate(txt) {
                         continue;
                     }
                     dense_indices.push(i);
-                    dense_texts.push(txt.as_str());
+                    dense_texts.push(*txt);
                 }
                 if !dense_texts.is_empty() {
                     let raw_vecs = emb.encode(&dense_texts, false)?;
@@ -816,8 +1099,8 @@ impl CogCacheStore {
         let mut new_vecs = 0usize;
 
         // Pre-compress & update df before transaction
-        let mut compressed: Vec<Vec<u8>> = Vec::with_capacity(chunks.len());
-        for (txt, _) in chunks {
+        let mut compressed: Vec<Vec<u8>> = Vec::with_capacity(filtered.len());
+        for (txt, _, _) in &filtered {
             compressed.push(zlib_compress(txt, zlevel)?);
             let combined = format!("{} {}", rref, txt);
             for w in extract_content_words(&combined) {
@@ -825,11 +1108,12 @@ impl CogCacheStore {
             }
         }
 
+        let new_last_seq = start_cid + (filtered.len() as i64) - 1;
         {
             let tx = g.conn.transaction()?;
             {
                 let mut st_c = tx.prepare_cached(
-                    "INSERT INTO l3_chunks(cid, ref, thread_id, seq_pos, pinned, text_z) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                    "INSERT INTO l3_chunks(cid, ref, thread_id, seq_pos, pinned, text_z, content_hash, last_seen_seq) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
                 )?;
                 let mut st_f = tx.prepare_cached(
                     "INSERT INTO l3_fts(rowid, ref, text) VALUES (?1, ?2, ?3)",
@@ -838,23 +1122,37 @@ impl CogCacheStore {
                     "INSERT INTO l3_vec(rowid, embedding) VALUES (?1, vec_int8(?2))",
                 )?;
                 let pin_i = if pinned { 1i64 } else { 0i64 };
-                for (i, ((txt, pos), blob)) in chunks.iter().zip(compressed.iter()).enumerate() {
+                for (i, ((txt, pos, chash), blob)) in filtered.iter().zip(compressed.iter()).enumerate() {
                     let cid = start_cid + (i as i64);
-                    st_c.execute(params![cid, rref, thread_id, *pos, pin_i, blob])?;
+                    st_c.execute(params![cid, rref, thread_id, *pos, pin_i, blob, chash, cid])?;
                     st_f.execute(params![cid, rref, txt])?;
                     if let Some(qvec) = dense_map.get(&i) {
                         st_v.execute(params![cid, i8_slice_as_u8(qvec)])?;
                         new_vecs += 1;
                     }
                 }
+                if !dup_existing_cids.is_empty() {
+                    let mut st_u = tx.prepare_cached(
+                        "UPDATE l3_chunks SET last_seen_seq = ?1, pinned = MAX(pinned, ?2) WHERE cid = ?3",
+                    )?;
+                    for cid in &dup_existing_cids {
+                        st_u.execute(params![new_last_seq, pin_i, *cid])?;
+                    }
+                }
             }
             tx.commit()?;
         }
 
-        g.next_cid = start_cid + (chunks.len() as i64);
-        g.total_chunks += chunks.len();
+        g.next_cid = start_cid + (filtered.len() as i64);
+        g.total_chunks += filtered.len();
         g.total_vecs += new_vecs;
-        Ok(chunks.len())
+        g.dedup_skipped += skipped_count;
+        g.ingest_calls += 1;
+        g.total_ingest_ms += t0.elapsed().as_secs_f64() * 1000.0;
+        if !g.is_memory && wal_every > 0 && (g.ingest_calls % wal_every == 0) {
+            let _ = g.conn.execute_batch("PRAGMA wal_checkpoint(PASSIVE);");
+        }
+        Ok(filtered.len())
     }
 
     pub fn ingest_l3_text(
@@ -874,7 +1172,7 @@ impl CogCacheStore {
         self.ingest_l3_chunks(&chunks, rref, thread_id, pinned, embed_dense)
     }
 
-    fn dense_cids(&self, query: &str, limit: usize) -> Result<Vec<(i64, f64)>> {
+    fn dense_cids(&self, query: &str, limit: usize, ref_prefix: Option<&str>) -> Result<Vec<(i64, f64)>> {
         let Some(ref emb) = self.embedder else {
             return Ok(Vec::new());
         };
@@ -888,10 +1186,59 @@ impl CogCacheStore {
         let q_vecs = emb.encode(&[query], true)?;
         let q_i8 = quantize_int8(&q_vecs[0], dense_dim);
         let q_bytes = i8_slice_as_u8(&q_i8);
+        let pfx_clean = ref_prefix.map(|s| s.trim()).filter(|s| !s.is_empty());
 
         let t0 = Instant::now();
         let mut g = self.inner.lock().unwrap();
-        let out: Vec<(i64, f64)> = {
+        let out: Vec<(i64, f64)> = if let Some(pfx) = pfx_clean {
+            // Try sqlite-vec rowid IN (prefix subquery) first; fall back to bounded over-fetch + filter.
+            let scoped_res: std::result::Result<Vec<(i64, f64)>, rusqlite::Error> =
+                if let Some(upper) = prefix_upper_bound(pfx) {
+                    g.conn
+                        .prepare(
+                            "SELECT rowid, distance FROM l3_vec WHERE embedding MATCH vec_int8(?1) AND k = ?2 AND rowid IN (SELECT cid FROM l3_chunks WHERE ref >= ?3 AND ref < ?4)",
+                        )
+                        .and_then(|mut stmt| {
+                            let rows = stmt.query_map(params![q_bytes, limit as i64, pfx, upper], |r| {
+                                Ok((r.get::<_, i64>(0)?, 1.0 - r.get::<_, f64>(1)?))
+                            })?;
+                            let mut v = Vec::new();
+                            for r in rows {
+                                v.push(r?);
+                            }
+                            Ok(v)
+                        })
+                } else {
+                    Err(rusqlite::Error::InvalidQuery)
+                };
+            match scoped_res {
+                Ok(v) => v,
+                Err(_) => {
+                    let over_k = total_vecs.min(limit.saturating_mul(16).max(512));
+                    let mut stmt = g.conn.prepare(
+                        "SELECT v.rowid, v.distance, c.ref FROM l3_vec v JOIN l3_chunks c ON c.cid = v.rowid WHERE v.embedding MATCH vec_int8(?1) AND k = ?2",
+                    )?;
+                    let rows = stmt.query_map(params![q_bytes, over_k as i64], |r| {
+                        Ok((
+                            r.get::<_, i64>(0)?,
+                            1.0 - r.get::<_, f64>(1)?,
+                            r.get::<_, String>(2)?,
+                        ))
+                    })?;
+                    let mut v = Vec::new();
+                    for r in rows {
+                        let (cid, sim, rref) = r?;
+                        if rref.starts_with(pfx) {
+                            v.push((cid, sim));
+                            if v.len() >= limit {
+                                break;
+                            }
+                        }
+                    }
+                    v
+                }
+            }
+        } else {
             let mut stmt = g.conn.prepare(
                 "SELECT rowid, distance FROM l3_vec WHERE embedding MATCH vec_int8(?1) AND k = ?2",
             )?;
@@ -908,6 +1255,95 @@ impl CogCacheStore {
         Ok(out)
     }
 
+    /// Unified RRF candidate scorer shared by `l3_search` and `search_adaptive`,
+    /// supporting optional recency boost and `ref_prefix` scoping.
+    fn score_l3_candidates(
+        &self,
+        query: &str,
+        mode: &str,
+        recency_weight: Option<f64>,
+        ref_prefix: Option<&str>,
+    ) -> Result<(Vec<(i64, f64)>, Vec<String>)> {
+        let t0 = Instant::now();
+        let (bm_w, dn_w) = query_fusion_weights(query);
+        let rrf_k = 40.0;
+        let mut scores: HashMap<i64, f64> = HashMap::new();
+        let q_terms = extract_content_words(query);
+        let pfx_clean = ref_prefix.map(|s| s.trim()).filter(|s| !s.is_empty());
+
+        if mode == "bm25" || mode == "hybrid" {
+            let bm_hits = self.inner.lock().unwrap().bm25_cids(&q_terms, 60, pfx_clean);
+            for (rank, cid) in bm_hits.into_iter().enumerate() {
+                *scores.entry(cid).or_insert(0.0) += bm_w / (rrf_k + (rank as f64) + 1.0);
+            }
+        }
+        if mode == "dense" || mode == "hybrid" {
+            for (rank, (cid, sim)) in self.dense_cids(query, 60, pfx_clean)?.into_iter().enumerate() {
+                *scores.entry(cid).or_insert(0.0) +=
+                    dn_w / (rrf_k + (rank as f64) + 1.0) + 0.06 * sim.max(0.0);
+            }
+        }
+
+        let (eff_recency, max_cid_f) = {
+            let g = self.inner.lock().unwrap();
+            (
+                recency_weight.unwrap_or(g.cfg.recency_weight).max(0.0),
+                (g.next_cid - 1).max(1) as f64,
+            )
+        };
+
+        if !scores.is_empty() && (eff_recency > 0.0 || pfx_clean.is_some()) {
+            let cids: Vec<i64> = scores.keys().copied().collect();
+            let meta_map: HashMap<i64, (String, i64)> = {
+                let g = self.inner.lock().unwrap();
+                let placeholders = vec!["?"; cids.len()].join(",");
+                let sql = format!(
+                    "SELECT cid, ref, last_seen_seq FROM l3_chunks WHERE cid IN ({})",
+                    placeholders
+                );
+                let mut stmt = g.conn.prepare(&sql)?;
+                let rows = stmt.query_map(rusqlite::params_from_iter(cids.iter()), |r| {
+                    Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?, r.get::<_, i64>(2)?))
+                })?;
+                let mut m = HashMap::with_capacity(cids.len());
+                for row in rows {
+                    let (cid, rref, lseq) = row?;
+                    m.insert(cid, (rref, lseq));
+                }
+                m
+            };
+            scores.retain(|cid, sc| {
+                let Some((rref, lseq)) = meta_map.get(cid) else {
+                    return false;
+                };
+                if let Some(pfx) = pfx_clean {
+                    if !rref.starts_with(pfx) {
+                        return false;
+                    }
+                }
+                if eff_recency > 0.0 {
+                    let eff_pos = (*cid).max(*lseq).max(1) as f64;
+                    let norm_pos = (eff_pos / max_cid_f).clamp(0.0, 1.0);
+                    *sc *= 1.0 + eff_recency * norm_pos;
+                }
+                true
+            });
+        }
+
+        let mut ranked: Vec<(i64, f64)> = scores.into_iter().collect();
+        ranked.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
+
+        {
+            let mut g = self.inner.lock().unwrap();
+            g.search_calls += 1;
+            if ranked.is_empty() {
+                g.search_zero_hits += 1;
+            }
+            g.total_search_ms += t0.elapsed().as_secs_f64() * 1000.0;
+        }
+        Ok((ranked, q_terms))
+    }
+
     /// Compact L3 pointer search (FTS5 BM25 + sqlite-vec int8 cosine RRF).
     pub fn l3_search(
         &self,
@@ -916,29 +1352,22 @@ impl CogCacheStore {
         mode: &str,
         snippet_chars: usize,
     ) -> Result<Vec<L3SearchHit>> {
-        let (bm_w, dn_w) = query_fusion_weights(query);
-        let rrf_k = 40.0;
-        let mut scores: HashMap<i64, f64> = HashMap::new();
-        let q_terms = extract_content_words(query);
+        self.l3_search_opts(query, top_k, mode, snippet_chars, None, None)
+    }
 
-        if mode == "bm25" || mode == "hybrid" {
-            let bm_hits = self.inner.lock().unwrap().bm25_cids(&q_terms, 60);
-            for (rank, cid) in bm_hits.into_iter().enumerate() {
-                *scores.entry(cid).or_insert(0.0) += bm_w / (rrf_k + (rank as f64) + 1.0);
-            }
-        }
-        if mode == "dense" || mode == "hybrid" {
-            for (rank, (cid, sim)) in self.dense_cids(query, 60)?.into_iter().enumerate() {
-                *scores.entry(cid).or_insert(0.0) +=
-                    dn_w / (rrf_k + (rank as f64) + 1.0) + 0.06 * sim.max(0.0);
-            }
-        }
-        if scores.is_empty() {
+    pub fn l3_search_opts(
+        &self,
+        query: &str,
+        top_k: usize,
+        mode: &str,
+        snippet_chars: usize,
+        recency_weight: Option<f64>,
+        ref_prefix: Option<&str>,
+    ) -> Result<Vec<L3SearchHit>> {
+        let (mut ranked, _) = self.score_l3_candidates(query, mode, recency_weight, ref_prefix)?;
+        if ranked.is_empty() {
             return Ok(Vec::new());
         }
-
-        let mut ranked: Vec<(i64, f64)> = scores.into_iter().collect();
-        ranked.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
         ranked.truncate(top_k);
 
         let cids: Vec<i64> = ranked.iter().map(|(c, _)| *c).collect();
@@ -1035,35 +1464,42 @@ impl CogCacheStore {
         best_last: Option<bool>,
         multihop: bool,
     ) -> Result<Vec<AdaptiveSpan>> {
+        self.search_adaptive_opts(
+            query,
+            mode,
+            max_anchors,
+            neighbor_radius,
+            max_chars,
+            best_last,
+            multihop,
+            None,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn search_adaptive_opts(
+        &self,
+        query: &str,
+        mode: &str,
+        max_anchors: Option<usize>,
+        neighbor_radius: Option<usize>,
+        max_chars: Option<usize>,
+        best_last: Option<bool>,
+        multihop: bool,
+        recency_weight: Option<f64>,
+        ref_prefix: Option<&str>,
+    ) -> Result<Vec<AdaptiveSpan>> {
         let cfg = self.inner.lock().unwrap().cfg.clone();
         let m_anc = max_anchors.unwrap_or(cfg.max_anchors);
         let n_rad = neighbor_radius.unwrap_or(cfg.neighbor_radius) as i64;
         let m_chars = max_chars.unwrap_or(cfg.max_paged_span_chars);
         let b_last = best_last.unwrap_or(cfg.best_last);
 
-        let (bm_w, dn_w) = query_fusion_weights(query);
-        let rrf_k = 40.0;
-        let mut scores: HashMap<i64, f64> = HashMap::new();
-        let q_terms = extract_content_words(query);
-
-        if mode == "bm25" || mode == "hybrid" {
-            let bm_hits = self.inner.lock().unwrap().bm25_cids(&q_terms, 60);
-            for (rank, cid) in bm_hits.into_iter().enumerate() {
-                *scores.entry(cid).or_insert(0.0) += bm_w / (rrf_k + (rank as f64) + 1.0);
-            }
-        }
-        if mode == "dense" || mode == "hybrid" {
-            for (rank, (cid, sim)) in self.dense_cids(query, 60)?.into_iter().enumerate() {
-                *scores.entry(cid).or_insert(0.0) +=
-                    dn_w / (rrf_k + (rank as f64) + 1.0) + 0.06 * sim.max(0.0);
-            }
-        }
-        if scores.is_empty() {
+        let (ranked, q_terms) = self.score_l3_candidates(query, mode, recency_weight, ref_prefix)?;
+        if ranked.is_empty() {
             return Ok(Vec::new());
         }
-
-        let mut ranked: Vec<(i64, f64)> = scores.into_iter().collect();
-        ranked.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
         let top_score = ranked[0].1;
 
         let mut anchors: Vec<(i64, f64)> = Vec::new();
@@ -1073,6 +1509,7 @@ impl CogCacheStore {
             }
         }
 
+        let pfx_clean = ref_prefix.map(|s| s.trim()).filter(|s| !s.is_empty());
         if multihop && cfg.multihop_depth > 0 {
             let mut seen_cids: HashSet<i64> = anchors.iter().map(|(c, _)| *c).collect();
             let mut seen_terms: HashSet<String> = q_terms.iter().cloned().collect();
@@ -1096,7 +1533,7 @@ impl CogCacheStore {
                     .inner
                     .lock()
                     .unwrap()
-                    .bm25_cids(&hop_terms, 16)
+                    .bm25_cids(&hop_terms, 16, pfx_clean)
                     .into_iter()
                     .filter(|c| !seen_cids.contains(c))
                     .take(4)
@@ -1148,6 +1585,11 @@ impl CogCacheStore {
             let mut first_meta: Option<(i64, String)> = None;
             for c in lo..=hi {
                 if let Some((txt, seq_pos, rref)) = text_map.get(&c) {
+                    if let Some(pfx) = pfx_clean {
+                        if !rref.starts_with(pfx) {
+                            continue;
+                        }
+                    }
                     if first_meta.is_none() {
                         first_meta = Some((*seq_pos, rref.clone()));
                     }
