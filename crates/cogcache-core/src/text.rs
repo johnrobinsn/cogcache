@@ -43,6 +43,32 @@ pub fn is_log_boilerplate(text: &str) -> bool {
     LOG_BOILERPLATE_RE.is_match(text) && !text.contains("FATAL") && !text.contains("ERROR")
 }
 
+/// Deterministic 128-bit normalized content hash (double FNV-1a over whitespace-collapsed text).
+/// Used for zero-dependency L3 chunk deduplication.
+pub fn normalize_content_hash(text: &str) -> String {
+    let mut h1: u64 = 0xcbf29ce484222325;
+    let mut h2: u64 = 0x84222325cbf29ce4;
+    let mut prev_ws = true;
+    for b in text.bytes() {
+        let is_ws = b.is_ascii_whitespace();
+        let nb = if is_ws {
+            if prev_ws {
+                continue;
+            }
+            prev_ws = true;
+            b' '
+        } else {
+            prev_ws = false;
+            b.to_ascii_lowercase()
+        };
+        h1 ^= nb as u64;
+        h1 = h1.wrapping_mul(0x100000001b3);
+        h2 = h2.wrapping_mul(0x100000001b3);
+        h2 ^= (nb as u64).wrapping_add(0x9e3779b97f4a7c15);
+    }
+    format!("{:016x}{:016x}", h1, h2)
+}
+
 pub fn extract_content_words(text: &str) -> Vec<String> {
     let mut out = Vec::new();
     let mut seen = HashSet::new();

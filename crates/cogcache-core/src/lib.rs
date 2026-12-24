@@ -123,4 +123,116 @@ mod tests {
         assert_eq!(restored.stats().unwrap().l2_threads, 1);
         assert_eq!(restored.stats().unwrap().l3_chunks, st.l3_chunks);
     }
+
+    #[test]
+    fn test_l2_crud_lifecycle_and_directory_filtering() {
+        let store = CogCacheStore::open_in_memory(CogCacheConfig::default(), None).unwrap();
+        store
+            .upsert_l2_thread("stage1", "Stage 1 SFT", "old champion 49.0", "active", "p1", &["best=49.0".into()], 1)
+            .unwrap();
+        store
+            .upsert_l2_thread("stage15", "Stage 15B SLERP", "new champion 53.82", "pinned", "p0", &["best=53.82".into()], 15)
+            .unwrap();
+
+        let got = store.get_l2_thread("stage15").unwrap().expect("stage15 exists");
+        assert_eq!(got.title, "Stage 15B SLERP");
+        assert_eq!(got.updated_seq, 15);
+        assert!(store.get_l2_thread("missing").unwrap().is_none());
+
+        // Supersede stage1 -> hidden from active L1 directory, still searchable when active_only=false
+        assert!(store.set_l2_status("stage1", "superseded").unwrap());
+        assert!(!store.set_l2_status("missing", "archived").unwrap());
+
+        let dir_active = store.render_l1_directory().unwrap();
+        assert!(dir_active.contains("stage15"));
+        assert!(!dir_active.contains("stage1`"));
+
+        let dir_all = store.render_l1_directory_filtered(false, None).unwrap();
+        assert!(dir_all.contains("stage1`"));
+        assert!(dir_all.contains("stage15"));
+
+        let dir_cap = store.render_l1_directory_filtered(false, Some(1)).unwrap();
+        assert!(dir_cap.contains("stage15"));
+        assert!(!dir_cap.contains("stage1`"));
+
+        let hist = store.search_l2_filtered("champion", 5, false).unwrap();
+        assert_eq!(hist.len(), 2);
+        let active = store.search_l2_filtered("champion", 5, true).unwrap();
+        assert_eq!(active.len(), 1);
+        assert_eq!(active[0].slug, "stage15");
+
+        // Symmetric delete cleans both l2_threads and l2_fts
+        assert!(store.delete_l2_thread("stage1").unwrap());
+        assert!(!store.delete_l2_thread("stage1").unwrap());
+        assert!(store.get_l2_thread("stage1").unwrap().is_none());
+        let after_del = store.search_l2("stage1 old champion 49.0", 5).unwrap();
+        assert!(after_del.iter().all(|t| t.slug != "stage1"));
+    }
+
+    #[test]
+    fn test_l3_dedup_recency_ref_prefix_and_telemetry() {
+        let mut cfg = CogCacheConfig::default();
+        cfg.dedup_chunks = true;
+        let store = CogCacheStore::open_in_memory(cfg, Some(std::sync::Arc::new(DummyEmbedder))).unwrap();
+
+        let dup_batch = vec![
+            ("champion score report metric=47.21 stage=stock".to_string(), 0),
+            ("champion   score   report   metric=47.21   stage=stock".to_string(), 10), // whitespace-normalized dup
+        ];
+        let added1 = store.ingest_l3_chunks(&dup_batch, "turn:01", "", false, true).unwrap();
+        assert_eq!(added1, 1);
+
+        // Re-ingesting identical text across calls must skip insert & increment dedup_skipped
+        let added2 = store
+            .ingest_l3_chunks(&[("champion score report metric=47.21 stage=stock".to_string(), 20)], "turn:02", "", false, true)
+            .unwrap();
+        assert_eq!(added2, 0);
+
+        // Ingest filler chunks then a newer champion score report
+        let filler: Vec<(String, i64)> = (0..20)
+            .map(|i| (format!("intermediate training step={i} loss=0.{i:03} kl=0.02"), (i * 10) as i64))
+            .collect();
+        store.ingest_l3_chunks(&filler, "turn:05", "", false, true).unwrap();
+        store
+            .ingest_l3_chunks(
+                &[("champion score report metric=53.82 stage=15b".to_string(), 500)],
+                "turn:15",
+                "",
+                false,
+                true,
+            )
+            .unwrap();
+
+        // With recency_weight > 0, newer turn:15 outranks older turn:01 on identical query keywords
+        let hits = store
+            .l3_search_opts("champion score report metric", 2, "hybrid", 200, Some(0.40), None)
+            .unwrap();
+        assert_eq!(hits.len(), 2);
+        assert!(hits[0].text.contains("53.82"), "expected latest chunk first, got: {}", hits[0].text);
+
+        // ref_prefix scopes cleanly
+        let scoped = store
+            .l3_search_opts("champion score report", 5, "hybrid", 200, Some(0.20), Some("turn:01"))
+            .unwrap();
+        assert_eq!(scoped.len(), 1);
+        assert!(scoped[0].text.contains("47.21"));
+
+        // Adaptive search honors ref_prefix & recency_weight
+        let spans = store
+            .search_adaptive_opts("champion score report", "hybrid", Some(4), Some(0), Some(4000), Some(false), false, Some(0.40), Some("turn:15"))
+            .unwrap();
+        assert_eq!(spans.len(), 1);
+        assert!(spans[0].text.contains("53.82"));
+
+        // Zero-hit search increments search_zero_hits
+        let empty = store.l3_search("zzzznonexistentxyzzy99999", 5, "bm25", 200).unwrap();
+        assert!(empty.is_empty());
+
+        let st = store.stats().unwrap();
+        assert_eq!(st.dedup_skipped, 2);
+        assert!(st.search_calls >= 4);
+        assert!(st.search_zero_hits >= 1);
+        assert!(st.avg_ingest_ms >= 0.0);
+        assert!(st.avg_search_ms >= 0.0);
+    }
 }
