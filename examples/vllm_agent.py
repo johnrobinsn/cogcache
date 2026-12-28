@@ -27,9 +27,9 @@ COGCACHE_TOOLS: list[dict[str, Any]] = [
     {
         "type": "function",
         "function": {
-            "name": "l3_search",
+            "name": "search",
             "description": (
-                "Search evicted L3 virtual memory using hybrid BM25 keyword + semantic vector search. "
+                "Search paged virtual memory using hybrid BM25 keyword + semantic vector search. "
                 "Returns matching chunk IDs ([cid=...]) and excerpts."
             ),
             "parameters": {
@@ -51,10 +51,10 @@ COGCACHE_TOOLS: list[dict[str, Any]] = [
     {
         "type": "function",
         "function": {
-            "name": "l3_read_neighbors",
+            "name": "expand",
             "description": (
                 "Read contiguous chunks immediately before and after a specific chunk ID (cid) "
-                "from L3 memory to inspect surrounding turns, dates, or lines."
+                "from paged memory to inspect surrounding turns, dates, or lines."
             ),
             "parameters": {
                 "type": "object",
@@ -107,7 +107,7 @@ def ask_with_cogcache(
     *,
     base_url: str,
     model: str,
-    l2_outline: str = "",
+    outline: str = "",
     enable_thinking: bool = True,
     max_tool_steps: int = 4,
     max_tokens: int = 1024,
@@ -117,16 +117,16 @@ def ask_with_cogcache(
     t0 = time.perf_counter()
     max_cid = max(1, int(store.stats()["next_cid"]) - 1)
     sys_prompt = (
-        "You are a precise assistant with CogCache L1-L3 virtual memory over a long history.\n"
-        "Use `l3_search(query)` to locate relevant chunks and `l3_read_neighbors(cid, before, after)` "
+        "You are a precise assistant with CogCache virtual memory over a long history.\n"
+        "Use `search(query)` to locate relevant chunks and `expand(cid, before, after)` "
         "to inspect surrounding context when needed.\n"
         f"Valid chunk IDs (cid) are integers in 1..{max_cid}. Make at most {max_tool_steps} tool calls.\n"
         f"Final answer format: {answer_instruction}"
     )
 
     user_parts = []
-    if l2_outline:
-        user_parts.append(l2_outline)
+    if outline:
+        user_parts.append(outline)
     user_parts.append(f"## Question\n{question}\n\n{answer_instruction}")
 
     messages: list[dict[str, Any]] = [
@@ -163,44 +163,44 @@ def ask_with_cogcache(
                 raw_args = fn.get("arguments") or "{}"
                 args = json.loads(raw_args) if isinstance(raw_args, str) else dict(raw_args)
 
-                if fname == "l3_search":
+                if fname == "search":
                     q_str = str(args.get("query") or "").strip()
                     top_k = max(1, min(int(args.get("top_k") or 5), 8))
-                    hits = store.l3_search(q_str, top_k=top_k + 2, mode="hybrid", snippet_chars=360)
+                    hits = store.search(q_str, top_k=top_k + 2, mode="hybrid", snippet_chars=360)
                     lines, top_new = [], None
                     for h in hits:
                         cid = int(h["cid"])
                         if cid in seen_cids:
                             lines.append(f"- [cid={cid} | already shown] {h['snippet'][:140]}")
                         else:
-                            lines.append(f"- [cid={cid} | {h['ref']}] {h['snippet']}")
+                            lines.append(f"- [cid={cid} | {h['source']}] {h['snippet']}")
                             seen_cids.add(cid)
                             if top_new is None:
                                 top_new = cid
                         if len(lines) >= top_k:
                             break
-                    expand = ""
+                    expand_txt = ""
                     if top_new is not None:
-                        nb = store.l3_read_neighbors(top_new, before=1, after=1, max_chars=2400)
+                        nb = store.expand(top_new, before=1, after=1, max_chars=2400)
                         for ch in nb["chunks"]:
                             seen_cids.add(int(ch["cid"]))
-                        expand = f"\n\n[Expanded cid {nb['cid_lo']}..{nb['cid_hi']}]\n{nb['text']}"
-                    tool_out = f"l3_search('{q_str}'):\n" + ("\n".join(lines) if lines else "(no matches)") + expand
+                        expand_txt = f"\n\n[Expanded cid {nb['cid_lo']}..{nb['cid_hi']}]\n{nb['text']}"
+                    tool_out = f"search('{q_str}'):\n" + ("\n".join(lines) if lines else "(no matches)") + expand_txt
                     searches += 1
-                    actions.append(f"l3_search({q_str!r})")
-                elif fname == "l3_read_neighbors":
+                    actions.append(f"search({q_str!r})")
+                elif fname == "expand":
                     cid = int(args.get("cid", -1))
                     bef = max(0, min(int(args.get("before", 2)), 6))
                     aft = max(0, min(int(args.get("after", 2)), 6))
                     if cid < 1 or cid > max_cid:
                         tool_out = f"Error: cid={cid} out of valid range 1..{max_cid}."
                     else:
-                        nb = store.l3_read_neighbors(cid, before=bef, after=aft, max_chars=4500)
+                        nb = store.expand(cid, before=bef, after=aft, max_chars=4500)
                         for ch in nb["chunks"]:
                             seen_cids.add(int(ch["cid"]))
-                        tool_out = f"[L3 chunks cid {nb['cid_lo']}..{nb['cid_hi']}]\n{nb['text']}"
+                        tool_out = f"[Chunks cid {nb['cid_lo']}..{nb['cid_hi']}]\n{nb['text']}"
                     reads += 1
-                    actions.append(f"l3_read_neighbors({cid}, {bef}, {aft})")
+                    actions.append(f"expand({cid}, {bef}, {aft})")
                 else:
                     tool_out = f"Unknown tool: {fname}"
 
@@ -243,11 +243,10 @@ def main() -> None:
     ap.add_argument("--no-thinking", action="store_true")
     args = ap.parse_args()
 
-    print("1) Loading CPU ONNX EmbeddingGemma-2 (auto-downloads from HuggingFace, 0 MB GPU VRAM)...")
-    emb = cogcache.OnnxEmbedder(intra_threads=8, batch_size=16)
+    print("1) Opening ephemeral :memory: CogCache (auto-loads shared CPU ONNX EmbeddingGemma-2, 0 MB GPU VRAM)...")
+    cc = cogcache.CogCache(max_mb=64.0, chunk_chars=240)
 
-    print("2) Ingesting 200-session synthetic history into ephemeral :memory: CogCache...")
-    cc = cogcache.CogCache(embedder=emb, chunk_chars=240, l3_max_mb=64.0)
+    print("2) Ingesting 200-session synthetic history...")
     chunks = []
     for i in range(200):
         if i == 12:
@@ -259,10 +258,10 @@ def main() -> None:
         else:
             txt = f"[session_{(i//10)+1} | 2026-{(i%11)+1:02d}-{(i%27)+1:02d}] Routine standup log {i}: reviewed CI pipeline latency and ticket queue."
         chunks.append((txt, i * 30))
-    cc.ingest_l3_chunks(chunks, ref_name="demo-history", embed_dense=True)
-    outline = cc.build_l2_outline(slug="timeline", title="Conversation Session Timeline", max_entries=24)
+    cc.ingest_chunks(chunks, source="demo-history", embed=True)
+    outline = cc.build_outline_note(key="timeline", title="Conversation Session Timeline", max_entries=24)
     st = cc.stats()
-    print(f"   Ingested {st['l3_chunks']} chunks | :memory: DB = {st['used_bytes']/1e6:.2f} MB")
+    print(f"   Ingested {st['chunks']} chunks | :memory: DB = {st['used_bytes']/1e6:.2f} MB")
 
     q = "What is the FINAL launch codename of Maya's mentor's secret project?"
     print(f"\n3) Asking {args.model}: {q}")
@@ -271,7 +270,7 @@ def main() -> None:
         q,
         base_url=args.base_url,
         model=args.model,
-        l2_outline=outline,
+        outline=outline,
         enable_thinking=not args.no_thinking,
         answer_instruction="Reply with ONLY the exact project codename.",
     )

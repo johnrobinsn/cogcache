@@ -12,8 +12,8 @@ pub use embedder::onnx_embedder::{
 pub use error::{CogCacheError, Result};
 pub use manager::CogCacheManager;
 pub use store::{
-    AdaptiveSpan, CogCacheConfig, CogCacheStore, L2Thread, L3ChunkEntry, L3NeighborSpan,
-    L3SearchHit, StoreStats,
+    ChunkEntry, CogCacheConfig, CogCacheStore, ExpandSpan, IngestOptions, Note, NoteOptions,
+    SearchHit, SearchOptions, StoreStats,
 };
 pub use text::{fine_chunk_text, quantize_int8};
 
@@ -43,17 +43,20 @@ mod tests {
     }
 
     #[test]
-    fn test_fts5_bm25_and_l2_l3_roundtrip() {
+    fn test_fts5_bm25_notes_and_expand_roundtrip() {
         let store = CogCacheStore::open_in_memory(CogCacheConfig::default(), None).unwrap();
+        let constraints = vec!["batch_queue_limit=720".to_string()];
         store
-            .upsert_l2_thread(
+            .set_note(
                 "rust-sql",
                 "Zero-Copy SQL Parser",
                 "CURRENT FINAL: batch_queue_limit=720",
-                "active",
-                "p0",
-                &["batch_queue_limit=720".into()],
-                1,
+                NoteOptions {
+                    constraints: &constraints,
+                    priority: "p0",
+                    status: "active",
+                    updated_seq: 1,
+                },
             )
             .unwrap();
 
@@ -70,31 +73,62 @@ mod tests {
             10_000,
         ));
         store
-            .ingest_l3_chunks(&chunks, "archive:notify-push-build-019", "notify-push", false, false)
+            .ingest_chunks(
+                &chunks,
+                IngestOptions {
+                    source: "archive:notify-push-build-019",
+                    thread_id: "notify-push",
+                    pinned: false,
+                    embed: false,
+                    ..Default::default()
+                },
+            )
             .unwrap();
 
         let hits = store
-            .l3_search("archive:notify-push-build-019 FATAL error code", 5, "bm25", 200)
+            .search(
+                "archive:notify-push-build-019 FATAL error code",
+                SearchOptions {
+                    top_k: 5,
+                    mode: "bm25",
+                    snippet_chars: 200,
+                    ..Default::default()
+                },
+            )
             .unwrap();
         assert!(!hits.is_empty());
         assert!(hits[0].text.contains("FATAL_DEEP_49665"), "top hit was: {}", hits[0].text);
+        assert_eq!(hits[0].cid, hits[0].cid_lo);
+        assert_eq!(hits[0].cid, hits[0].cid_hi);
 
-        let nb = store.l3_read_neighbors(hits[0].cid, 2, 0, 4000).unwrap();
+        let nb = store.expand(hits[0].cid, 2, 0, 4000).unwrap();
         assert_eq!(nb.chunks.len(), 3);
-        let l2 = store.search_l2("batch_queue_limit rust-sql", 3).unwrap();
-        assert_eq!(l2.len(), 1);
-        assert_eq!(l2[0].slug, "rust-sql");
+
+        let notes = store.search_notes("batch_queue_limit rust-sql", false, Some(3)).unwrap();
+        assert_eq!(notes.len(), 1);
+        assert_eq!(notes[0].key, "rust-sql");
     }
 
     #[test]
-    fn test_memory_fifo_eviction_and_snapshot_restore() {
+    fn test_auto_fifo_eviction_and_snapshot_restore() {
         let mut cfg = CogCacheConfig::default();
-        cfg.l3_max_mb = 0.5;
-        cfg.l3_high_watermark = 1.10;
-        cfg.l3_low_watermark = 0.90;
-        let store = CogCacheStore::open_in_memory(cfg.clone(), Some(std::sync::Arc::new(DummyEmbedder))).unwrap();
+        cfg.max_mb = 0.5;
+        cfg.high_watermark = 1.10;
+        cfg.low_watermark = 0.90;
+        let store =
+            CogCacheStore::open_in_memory(cfg.clone(), Some(std::sync::Arc::new(DummyEmbedder))).unwrap();
         store
-            .upsert_l2_thread("pinned-l2", "Pinned Thread", "Critical constraint", "active", "p0", &[], 1)
+            .set_note(
+                "pinned-note",
+                "Pinned Note",
+                "Critical constraint",
+                NoteOptions {
+                    priority: "p0",
+                    status: "active",
+                    updated_seq: 1,
+                    ..Default::default()
+                },
+            )
             .unwrap();
 
         let mut chunks = Vec::new();
@@ -104,73 +138,137 @@ mod tests {
                 (i * 15) as i64,
             ));
         }
-        store.ingest_l3_chunks(&chunks, "stream", "", false, true).unwrap();
-        let before = store.used_bytes().unwrap();
-        assert!(before > 550_000, "expected >0.55 MB before eviction, got {}", before);
-
-        let evicted = store.evict_fifo_if_needed(200).unwrap();
-        assert!(evicted > 0, "expected FIFO eviction to run");
-        let after = store.used_bytes().unwrap();
-        assert!(after < before, "expected live RAM to shrink: {} -> {}", before, after);
+        // Ingesting beyond max_mb * high_watermark automatically enforces amortized FIFO eviction!
+        store
+            .ingest_chunks(
+                &chunks,
+                IngestOptions {
+                    source: "stream",
+                    embed: true,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
 
         let st = store.stats().unwrap();
-        assert_eq!(st.l2_threads, 1, "L2 must be exempt from FIFO eviction");
+        assert!(st.evicted_rows > 0, "expected automatic FIFO eviction during ingest");
+        assert!(st.evict_runs >= 1);
+        assert_eq!(st.notes, 1, "Working notes must be exempt from FIFO eviction");
+
+        // Manual eviction remains safe and idempotent when already below watermark
+        let extra = store.evict_if_needed(200).unwrap();
+        assert_eq!(extra, 0);
 
         // Serialize -> Deserialize roundtrip!
-        let snap = store.snapshot_bytes().unwrap();
+        let snap = store.snapshot().unwrap();
         assert!(!snap.is_empty());
-        let restored = CogCacheStore::from_snapshot(&snap, cfg, Some(std::sync::Arc::new(DummyEmbedder))).unwrap();
-        assert_eq!(restored.stats().unwrap().l2_threads, 1);
-        assert_eq!(restored.stats().unwrap().l3_chunks, st.l3_chunks);
+        let restored =
+            CogCacheStore::from_snapshot(&snap, cfg, Some(std::sync::Arc::new(DummyEmbedder))).unwrap();
+        assert_eq!(restored.stats().unwrap().notes, 1);
+        assert_eq!(restored.stats().unwrap().chunks, st.chunks);
     }
 
     #[test]
-    fn test_l2_crud_lifecycle_and_directory_filtering() {
+    fn test_notes_crud_lifecycle_listing_and_render_overflow() {
         let store = CogCacheStore::open_in_memory(CogCacheConfig::default(), None).unwrap();
+        let c1 = vec!["best=49.0".to_string()];
+        let c2 = vec!["best=53.82".to_string()];
         store
-            .upsert_l2_thread("stage1", "Stage 1 SFT", "old champion 49.0", "active", "p1", &["best=49.0".into()], 1)
+            .set_note(
+                "stage1",
+                "Stage 1 SFT",
+                "old champion 49.0",
+                NoteOptions {
+                    constraints: &c1,
+                    priority: "p1",
+                    status: "active",
+                    updated_seq: 1,
+                },
+            )
             .unwrap();
         store
-            .upsert_l2_thread("stage15", "Stage 15B SLERP", "new champion 53.82", "pinned", "p0", &["best=53.82".into()], 15)
+            .set_note(
+                "stage15",
+                "Stage 15B SLERP",
+                "new champion 53.82",
+                NoteOptions {
+                    constraints: &c2,
+                    priority: "p0",
+                    status: "pinned",
+                    updated_seq: 15,
+                },
+            )
+            .unwrap();
+        store
+            .set_note(
+                "stage16",
+                "Stage 16 Eval",
+                "verification run complete",
+                NoteOptions {
+                    priority: "p2",
+                    status: "active",
+                    updated_seq: 16,
+                    ..Default::default()
+                },
+            )
             .unwrap();
 
-        let got = store.get_l2_thread("stage15").unwrap().expect("stage15 exists");
+        let got = store.get_note("stage15").unwrap().expect("stage15 exists");
         assert_eq!(got.title, "Stage 15B SLERP");
         assert_eq!(got.updated_seq, 15);
-        assert!(store.get_l2_thread("missing").unwrap().is_none());
+        assert!(store.get_note("missing").unwrap().is_none());
 
-        // Supersede stage1 -> hidden from active L1 directory, still searchable when active_only=false
-        assert!(store.set_l2_status("stage1", "superseded").unwrap());
-        assert!(!store.set_l2_status("missing", "archived").unwrap());
+        // Supersede stage1 -> hidden from active render_notes, still searchable when active_only=false
+        assert!(store.set_note_status("stage1", "superseded").unwrap());
+        assert!(!store.set_note_status("missing", "archived").unwrap());
 
-        let dir_active = store.render_l1_directory().unwrap();
+        let dir_active = store.render_notes(true, Some(16)).unwrap();
         assert!(dir_active.contains("stage15"));
-        assert!(!dir_active.contains("stage1`"));
+        assert!(dir_active.contains("stage16"));
+        assert!(!dir_active.contains("`stage1`"));
 
-        let dir_all = store.render_l1_directory_filtered(false, None).unwrap();
-        assert!(dir_all.contains("stage1`"));
-        assert!(dir_all.contains("stage15"));
-
-        let dir_cap = store.render_l1_directory_filtered(false, Some(1)).unwrap();
+        // Overflow hint when max_items truncates
+        let dir_cap = store.render_notes(true, Some(1)).unwrap();
         assert!(dir_cap.contains("stage15"));
-        assert!(!dir_cap.contains("stage1`"));
+        assert!(!dir_cap.contains("stage16"));
+        assert!(dir_cap.contains("(+1 more active notes"), "missing overflow hint: {dir_cap}");
 
-        let hist = store.search_l2_filtered("champion", 5, false).unwrap();
+        // Unlimited render with None or Some(0)
+        let dir_all = store.render_notes(false, None).unwrap();
+        assert!(dir_all.contains("`stage1`"));
+        assert!(dir_all.contains("stage15"));
+        assert!(dir_all.contains("stage16"));
+        assert!(!dir_all.contains("more"));
+
+        // Empty query lists all matching notes ordered by priority/recency
+        let all_notes = store.search_notes("", false, None).unwrap();
+        assert_eq!(all_notes.len(), 3);
+        assert_eq!(all_notes[0].key, "stage15");
+
+        let active_listed = store.search_notes("", true, None).unwrap();
+        assert_eq!(active_listed.len(), 2);
+        assert!(active_listed.iter().all(|n| n.key != "stage1"));
+
+        let limited_listed = store.search_notes("", false, Some(2)).unwrap();
+        assert_eq!(limited_listed.len(), 2);
+
+        // Keyword search respects active_only
+        let hist = store.search_notes("champion", false, Some(5)).unwrap();
         assert_eq!(hist.len(), 2);
-        let active = store.search_l2_filtered("champion", 5, true).unwrap();
+        let active = store.search_notes("champion", true, Some(5)).unwrap();
         assert_eq!(active.len(), 1);
-        assert_eq!(active[0].slug, "stage15");
+        assert_eq!(active[0].key, "stage15");
 
         // Symmetric delete cleans both l2_threads and l2_fts
-        assert!(store.delete_l2_thread("stage1").unwrap());
-        assert!(!store.delete_l2_thread("stage1").unwrap());
-        assert!(store.get_l2_thread("stage1").unwrap().is_none());
-        let after_del = store.search_l2("stage1 old champion 49.0", 5).unwrap();
-        assert!(after_del.iter().all(|t| t.slug != "stage1"));
+        assert!(store.delete_note("stage1").unwrap());
+        assert!(!store.delete_note("stage1").unwrap());
+        assert!(store.get_note("stage1").unwrap().is_none());
+        let after_del = store.search_notes("stage1 old champion 49.0", false, Some(5)).unwrap();
+        assert!(after_del.iter().all(|t| t.key != "stage1"));
     }
 
     #[test]
-    fn test_l3_dedup_recency_ref_prefix_and_telemetry() {
+    fn test_dedup_recency_source_prefix_window_and_telemetry() {
         let mut cfg = CogCacheConfig::default();
         cfg.dedup_chunks = true;
         let store = CogCacheStore::open_in_memory(cfg, Some(std::sync::Arc::new(DummyEmbedder))).unwrap();
@@ -179,12 +277,28 @@ mod tests {
             ("champion score report metric=47.21 stage=stock".to_string(), 0),
             ("champion   score   report   metric=47.21   stage=stock".to_string(), 10), // whitespace-normalized dup
         ];
-        let added1 = store.ingest_l3_chunks(&dup_batch, "turn:01", "", false, true).unwrap();
+        let added1 = store
+            .ingest_chunks(
+                &dup_batch,
+                IngestOptions {
+                    source: "turn:01",
+                    embed: true,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
         assert_eq!(added1, 1);
 
         // Re-ingesting identical text across calls must skip insert & increment dedup_skipped
         let added2 = store
-            .ingest_l3_chunks(&[("champion score report metric=47.21 stage=stock".to_string(), 20)], "turn:02", "", false, true)
+            .ingest_chunks(
+                &[("champion score report metric=47.21 stage=stock".to_string(), 20)],
+                IngestOptions {
+                    source: "turn:02",
+                    embed: true,
+                    ..Default::default()
+                },
+            )
             .unwrap();
         assert_eq!(added2, 0);
 
@@ -192,57 +306,116 @@ mod tests {
         let filler: Vec<(String, i64)> = (0..20)
             .map(|i| (format!("intermediate training step={i} loss=0.{i:03} kl=0.02"), (i * 10) as i64))
             .collect();
-        store.ingest_l3_chunks(&filler, "turn:05", "", false, true).unwrap();
         store
-            .ingest_l3_chunks(
+            .ingest_chunks(
+                &filler,
+                IngestOptions {
+                    source: "turn:05",
+                    embed: true,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        store
+            .ingest_chunks(
                 &[("champion score report metric=53.82 stage=15b".to_string(), 500)],
-                "turn:15",
-                "",
-                false,
-                true,
+                IngestOptions {
+                    source: "turn:15",
+                    embed: true,
+                    ..Default::default()
+                },
             )
             .unwrap();
 
         // With recency_weight > 0, newer turn:15 outranks older turn:01 on identical query keywords
         let hits = store
-            .l3_search_opts("champion score report metric", 2, "hybrid", 200, Some(0.40), None)
+            .search(
+                "champion score report metric",
+                SearchOptions {
+                    top_k: 2,
+                    recency_weight: Some(0.40),
+                    ..Default::default()
+                },
+            )
             .unwrap();
         assert_eq!(hits.len(), 2);
         assert!(hits[0].text.contains("53.82"), "expected latest chunk first, got: {}", hits[0].text);
 
-        // ref_prefix scopes cleanly
+        // best_last=true reverses ordering so highest-scoring hit lands last
+        let reversed = store
+            .search(
+                "champion score report metric",
+                SearchOptions {
+                    top_k: 2,
+                    recency_weight: Some(0.40),
+                    best_last: true,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(reversed.len(), 2);
+        assert!(reversed[1].text.contains("53.82"));
+
+        // source_prefix scopes cleanly
         let scoped = store
-            .l3_search_opts("champion score report", 5, "hybrid", 200, Some(0.20), Some("turn:01"))
+            .search(
+                "champion score report",
+                SearchOptions {
+                    top_k: 5,
+                    source_prefix: Some("turn:01"),
+                    recency_weight: Some(0.20),
+                    ..Default::default()
+                },
+            )
             .unwrap();
         assert_eq!(scoped.len(), 1);
         assert!(scoped[0].text.contains("47.21"));
 
-        // Adaptive search honors ref_prefix & recency_weight
-        let spans = store
-            .search_adaptive_opts("champion score report", "hybrid", Some(4), Some(0), Some(4000), Some(false), false, Some(0.40), Some("turn:15"))
+        // Unified search with window > 0 expands contiguous chunks and merges overlapping spans
+        let expanded = store
+            .search(
+                "champion score report",
+                SearchOptions {
+                    top_k: 4,
+                    window: 2,
+                    max_chars: Some(4000),
+                    recency_weight: Some(0.40),
+                    ..Default::default()
+                },
+            )
             .unwrap();
-        assert_eq!(spans.len(), 1);
-        assert!(spans[0].text.contains("53.82"));
+        assert!(!expanded.is_empty());
+        assert!(expanded[0].cid_lo < expanded[0].cid_hi, "window=2 should span multiple chunks");
+        assert!(expanded[0].text.contains("53.82"));
 
         // Zero-hit search increments search_zero_hits
-        let empty = store.l3_search("zzzznonexistentxyzzy99999", 5, "bm25", 200).unwrap();
+        let empty = store
+            .search(
+                "zzzznonexistentxyzzy99999",
+                SearchOptions {
+                    top_k: 5,
+                    mode: "bm25",
+                    ..Default::default()
+                },
+            )
+            .unwrap();
         assert!(empty.is_empty());
 
         let st = store.stats().unwrap();
         assert_eq!(st.dedup_skipped, 2);
-        assert!(st.search_calls >= 4);
+        assert!(st.search_calls >= 5);
         assert!(st.search_zero_hits >= 1);
         assert!(st.avg_ingest_ms >= 0.0);
         assert!(st.avg_search_ms >= 0.0);
     }
 
     #[test]
-    fn test_pr_review_fixes_whitespace_pin_promotion_ref_prefix_scale_and_defaults() {
+    fn test_whitespace_pin_promotion_source_prefix_scale_and_defaults() {
         // 1. Default derives for downstream Rust callers
         let def_stats = StoreStats::default();
-        assert_eq!(def_stats.l3_chunks, 0);
-        let def_l2 = L2Thread::default();
-        assert!(def_l2.slug.is_empty());
+        assert_eq!(def_stats.chunks, 0);
+        let def_note = Note::default();
+        assert!(def_note.key.is_empty());
 
         // 2. Trailing whitespace hashes identically to trimmed text
         assert_eq!(
@@ -250,36 +423,54 @@ mod tests {
             text::normalize_content_hash("  foo   bar \n\t ")
         );
 
-        // 3. Re-ingesting duplicate with pinned=true promotes existing chunk so FIFO cannot evict it
+        // 3. Re-ingesting duplicate with pinned=true promotes existing chunk so auto-FIFO cannot evict it
         let mut cfg = CogCacheConfig::default();
         cfg.dedup_chunks = true;
-        cfg.l3_max_mb = 0.08;
-        cfg.l3_high_watermark = 1.01;
-        cfg.l3_low_watermark = 0.50;
+        cfg.max_mb = 2.0;
+        cfg.high_watermark = 1.01;
+        cfg.low_watermark = 0.50;
         let store = CogCacheStore::open_in_memory(cfg, Some(std::sync::Arc::new(DummyEmbedder))).unwrap();
         assert_eq!(
             store
-                .ingest_l3_chunks(&[("critical pinned secret alpha_999".to_string(), 0)], "turn:01", "", false, true)
+                .ingest_chunks(
+                    &[("critical pinned secret alpha_999".to_string(), 0)],
+                    IngestOptions {
+                        source: "turn:01",
+                        pinned: false,
+                        embed: true,
+                        ..Default::default()
+                    },
+                )
                 .unwrap(),
             1
         );
         // Re-ingest exact same chunk with trailing newline & pinned=true -> dedup skips insert AND promotes pinned=1
         assert_eq!(
             store
-                .ingest_l3_chunks(&[("critical pinned secret alpha_999 \n".to_string(), 10)], "turn:02", "", true, true)
+                .ingest_chunks(
+                    &[("critical pinned secret alpha_999 \n".to_string(), 10)],
+                    IngestOptions {
+                        source: "turn:02",
+                        pinned: true,
+                        embed: true,
+                        ..Default::default()
+                    },
+                )
                 .unwrap(),
             0
         );
 
         // 4. Push 100 matching chunks under turn:99 (crowding out global top-60!) and verify
-        //    ref_prefix="turn:01" still retrieves turn:01 in bm25, dense, hybrid, AND multihop!
+        //    source_prefix="turn:01" still retrieves turn:01 in bm25, dense, hybrid, AND multihop!
         store
-            .ingest_l3_chunks(
+            .ingest_chunks(
                 &[("VAR target_alpha = link_beta_01 shared_query_needle".to_string(), 20)],
-                "turn:01",
-                "",
-                true,
-                true,
+                IngestOptions {
+                    source: "turn:01",
+                    pinned: true,
+                    embed: true,
+                    ..Default::default()
+                },
             )
             .unwrap();
         let mut crowd = Vec::new();
@@ -289,47 +480,75 @@ mod tests {
                 (100 + i * 10) as i64,
             ));
         }
-        store.ingest_l3_chunks(&crowd, "turn:99", "", false, true).unwrap();
+        store
+            .ingest_chunks(
+                &crowd,
+                IngestOptions {
+                    source: "turn:99",
+                    pinned: false,
+                    embed: true,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
 
         for mode in ["bm25", "dense", "hybrid"] {
             let scoped = store
-                .l3_search_opts("shared_query_needle", 5, mode, 200, Some(0.0), Some("turn:01"))
+                .search(
+                    "shared_query_needle",
+                    SearchOptions {
+                        top_k: 5,
+                        source_prefix: Some("turn:01"),
+                        mode,
+                        ..Default::default()
+                    },
+                )
                 .unwrap();
             assert!(
                 !scoped.is_empty(),
-                "ref_prefix='turn:01' returned 0 hits in mode={mode} when >60 later chunks matched"
+                "source_prefix='turn:01' returned 0 hits in mode={mode} when >60 later chunks matched"
             );
             assert!(
-                scoped.iter().all(|h| h.r#ref.starts_with("turn:01")),
-                "ref_prefix leaked in mode={mode}"
+                scoped.iter().all(|h| h.source.starts_with("turn:01")),
+                "source_prefix leaked in mode={mode}"
             );
         }
 
-        // Multihop must also strictly obey ref_prefix="turn:01" (never pull link_beta_01 from turn:99)
+        // Multihop must also strictly obey source_prefix="turn:01" (never pull link_beta_01 from turn:99)
         let spans = store
-            .search_adaptive_opts(
+            .search(
                 "target_alpha shared_query_needle",
-                "hybrid",
-                Some(4),
-                Some(0),
-                Some(4000),
-                Some(false),
-                true,
-                Some(0.0),
-                Some("turn:01"),
+                SearchOptions {
+                    top_k: 4,
+                    source_prefix: Some("turn:01"),
+                    window: 0,
+                    max_chars: Some(4000),
+                    multihop: true,
+                    ..Default::default()
+                },
             )
             .unwrap();
         assert!(!spans.is_empty());
         assert!(
-            spans.iter().all(|s| s.r#ref.starts_with("turn:01")),
-            "multihop leaked unrelated ref: {:?}",
+            spans.iter().all(|s| s.source.starts_with("turn:01")),
+            "multihop leaked unrelated source: {:?}",
             spans
         );
 
-        // FIFO eviction must preserve the promoted pinned chunk
-        let _ = store.evict_fifo_if_needed(50).unwrap();
+        // Lower cap via set_max_mb and verify FIFO eviction preserves the promoted pinned chunk
+        store.set_max_mb(0.08);
+        let evicted = store.evict_if_needed(50).unwrap();
+        assert!(evicted > 0, "expected FIFO eviction after lowering max_mb");
         let still_there = store
-            .l3_search_opts("critical pinned secret alpha_999", 3, "bm25", 200, None, Some("turn:01"))
+            .search(
+                "critical pinned secret alpha_999",
+                SearchOptions {
+                    top_k: 3,
+                    source_prefix: Some("turn:01"),
+                    mode: "bm25",
+                    ..Default::default()
+                },
+            )
             .unwrap();
         assert!(!still_there.is_empty(), "promoted pinned chunk was evicted!");
     }

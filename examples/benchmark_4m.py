@@ -3,11 +3,11 @@
 
 Compares native Full KV (up to the model's 128K ceiling) against the zero-PyTorch
 Rust `cogcache` engine (ephemeral `:memory:` SQLite + FTS5 + CPU Q4 ONNX
-`sqlite-vec` + native tool calling `l3_search` / `l3_read_neighbors`).
+`sqlite-vec` + native tool calling `search` / `expand`).
 
 Features 6 non-trivial tasks buried across the full stream depth (5%..96%):
   1. 3-revision superseded config value (must find highest-cid / latest override)
-  2. 2-revision superseded policy split across adjacent chunks (tests neighbor read)
+  2. 2-revision superseded policy split across adjacent chunks (tests expand)
   3. 2-hop entity -> artifact lookup (Project Borealis -> lead architect -> hash)
   4. 2-hop incident -> root cause lookup (INC-4092 -> shard -> postmortem cause)
   5. Mid-stream needle at 47% depth (classic lost-in-the-middle)
@@ -62,10 +62,10 @@ def _build_stream(target_tokens: int, seed: int = 2026) -> tuple[list[tuple[str,
     """Generate a deterministic engineering + memo stream of `target_tokens` real tokens.
 
     Returns:
-      - chunks: list of (text, approx_tok_pos, embed_dense)
-        Bulk telemetry logs go to FTS5 + zlib (`embed_dense=False`), while all narrative
+      - chunks: list of (text, approx_tok_pos, embed)
+        Bulk telemetry logs go to FTS5 + zlib (`embed=False`), while all narrative
         [MEMO]/[DECISION]/[POSTMORTEM] entries (hundreds of distractors + semantic needle)
-        are ALSO embedded into CPU `sqlite-vec` (`embed_dense=True`).
+        are ALSO embedded into CPU `sqlite-vec` (`embed=True`).
       - full_text: joined raw text (only materialized when <= 135K tokens to save RAM)
       - tasks: 6 graded questions with expected substring answers
     """
@@ -86,7 +86,7 @@ def _build_stream(target_tokens: int, seed: int = 2026) -> tuple[list[tuple[str,
         "scheduled a dry-run failover drill for the read replicas in the Frankfurt cluster",
     ]
 
-    # 8 needle records (6 tasks, including multi-revision overrides & 2-hop links)
+    # 12 needle records (6 tasks, including multi-revision overrides & 2-hop links)
     needles: list[tuple[float, str, bool]] = [
         (0.12, "[DECISION | rev-1] Initial deployment spec: telemetry-gateway production listening port is set to 6401.", True),
         (0.18, "[DECISION | rev-1] Database cluster policy: failover quorum threshold is configured to 5 nodes.", True),
@@ -103,8 +103,6 @@ def _build_stream(target_tokens: int, seed: int = 2026) -> tuple[list[tuple[str,
     ]
     needles.sort(key=lambda x: x[0])
 
-    # Cap total narrative distractor memos at ~250 so CPU ONNX embedding stays ~5-8s even at 4M tokens
-    # while still populating sqlite-vec with hundreds of realistic semantic distractors.
     est_chunks = max(1, target_chars // 480)
     memo_stride = max(4, est_chunks // 220)
 
@@ -136,7 +134,6 @@ def _build_stream(target_tokens: int, seed: int = 2026) -> tuple[list[tuple[str,
             txt = f"[{ts}] [MEMO | ops] {person} noted regarding {svc} (ticket OPS-{1000 + (chunk_i % 8999)}): {topic}."
             embed = True
         else:
-            # 4 compact telemetry lines per chunk (~480 chars, ~120 tokens)
             lines = []
             for k in range(4):
                 svc = services[(chunk_i + k) % len(services)]
@@ -197,11 +194,9 @@ def _build_stream(target_tokens: int, seed: int = 2026) -> tuple[list[tuple[str,
     return chunks, full_text, tasks
 
 
-def _ingest_tiered(cc: cogcache.CogCache, chunks: list[tuple[str, int, bool]], ref_name: str) -> tuple[float, int, int]:
+def _ingest_tiered(cc: cogcache.CogCache, chunks: list[tuple[str, int, bool]], source: str) -> tuple[float, int, int]:
     """Ingest chunks in original chronological order, embedding dense vectors for narrative chunks."""
     t0 = time.perf_counter()
-    # Flush contiguous runs of identical embed_dense flag to preserve exact chronological cid ordering
-    # while still taking advantage of batch Rust ingestion + batched ONNX embedding.
     n_dense = 0
     n_fts_only = 0
     run: list[tuple[str, int]] = []
@@ -209,7 +204,7 @@ def _ingest_tiered(cc: cogcache.CogCache, chunks: list[tuple[str, int, bool]], r
 
     for txt, pos, is_dense in chunks:
         if run_dense is not None and is_dense != run_dense:
-            cc.ingest_l3_chunks(run, ref_name=ref_name, embed_dense=run_dense)
+            cc.ingest_chunks(run, source=source, embed=run_dense)
             if run_dense:
                 n_dense += len(run)
             else:
@@ -219,7 +214,7 @@ def _ingest_tiered(cc: cogcache.CogCache, chunks: list[tuple[str, int, bool]], r
         run.append((txt, pos))
 
     if run and run_dense is not None:
-        cc.ingest_l3_chunks(run, ref_name=ref_name, embed_dense=run_dense)
+        cc.ingest_chunks(run, source=source, embed=run_dense)
         if run_dense:
             n_dense += len(run)
         else:
@@ -232,7 +227,6 @@ def run_scale(
     scale_label: str,
     target_tokens: int,
     *,
-    emb: cogcache.OnnxEmbedder,
     base_url: str,
     model: str,
     max_model_len: int,
@@ -243,14 +237,14 @@ def run_scale(
     total_chars = sum(len(c[0]) + 1 for c in chunks)
     est_tokens = int(total_chars / CHARS_PER_TOKEN)
 
-    # 1. Rust CogCache ingestion into ephemeral :memory: SQLite
-    cc = cogcache.CogCache(embedder=emb, chunk_chars=600, l3_max_mb=128.0)
-    ingest_s, n_fts, n_dense = _ingest_tiered(cc, chunks, ref_name=f"stream-{scale_label}")
+    # 1. Rust CogCache ingestion into ephemeral :memory: SQLite (auto-shares CPU ONNX embedder)
+    cc = cogcache.CogCache(max_mb=128.0, chunk_chars=600)
+    ingest_s, n_fts, n_dense = _ingest_tiered(cc, chunks, source=f"stream-{scale_label}")
     st = cc.stats()
     ram_mb = round(st["used_bytes"] / 1e6, 2)
     outline = (
         f"Chronological operations & memo stream '{scale_label}': "
-        f"{st['l3_chunks']:,} chunks (cids 1..{st['l3_chunks']:,}, ~{est_tokens:,} tokens). "
+        f"{st['chunks']:,} chunks (cids 1..{st['chunks']:,}, ~{est_tokens:,} tokens). "
         f"Higher cid = LATER chronological event; later [DECISION] revisions override earlier ones."
     )
 
@@ -258,7 +252,7 @@ def run_scale(
     t_q = time.perf_counter()
     hit_ok = 0
     for t in tasks:
-        hits = cc.l3_search(t["question"], top_k=6, mode="hybrid", snippet_chars=300)
+        hits = cc.search(t["question"], top_k=6, mode="hybrid", snippet_chars=300)
         joined = " ".join(h["snippet"].lower() for h in hits)
         if t["gold"].lower() in joined:
             hit_ok += 1
@@ -268,7 +262,7 @@ def run_scale(
         "scale": scale_label,
         "target_tokens": target_tokens,
         "est_tokens": est_tokens,
-        "chunks_total": st["l3_chunks"],
+        "chunks_total": st["chunks"],
         "chunks_fts_only": n_fts,
         "chunks_dense_embedded": n_dense,
         "ingest_s": round(ingest_s, 2),
@@ -313,7 +307,6 @@ def run_scale(
             ok = task["gold"].lower() in ans.lower()
             return ok, ans, int(usage.get("prompt_tokens", 0)), int(usage.get("completion_tokens", 0))
 
-        # Prime prefix cache on Q0, then run Q1..Q5 concurrently
         try:
             fk_res = [_fk(tasks[0])]
             with ThreadPoolExecutor(max_workers=3) as ex:
@@ -351,15 +344,15 @@ def run_scale(
     def _cc(task: dict[str, Any]) -> tuple[bool, dict[str, Any]]:
         q_blk = (
             f"{task['question']}\n"
-            "Note: For multi-hop questions, run a second l3_search for the intermediate entity/shard. "
-            "For superseded policies or split revisions, check for higher-cid updates or call l3_read_neighbors."
+            "Note: For multi-hop questions, run a second search for the intermediate entity/shard. "
+            "For superseded policies or split revisions, check for higher-cid updates or call expand."
         )
         res = ask_with_cogcache(
             cc,
             q_blk,
             base_url=base_url,
             model=model,
-            l2_outline=outline,
+            outline=outline,
             enable_thinking=enable_thinking,
             max_tool_steps=4,
             max_tokens=1024,
@@ -418,9 +411,6 @@ def main() -> None:
     scale_map = {"32k": 32_768, "100k": 100_000, "115k": 115_000, "512k": 524_288, "1m": 1_048_576, "4m": 4_194_304}
     chosen = [s.strip().lower() for s in args.scales.split(",") if s.strip()]
 
-    print("Loading CPU Q4 ONNX EmbeddingGemma-2 (0 MB GPU VRAM, zero PyTorch)...", flush=True)
-    emb = cogcache.OnnxEmbedder(intra_threads=8, batch_size=16)
-
     print(f"\n=== CogCache Large-Context Scaling ({'CPU-Only' if args.no_llm else args.model}) ===", flush=True)
     results = []
     for s in chosen:
@@ -430,7 +420,6 @@ def main() -> None:
             run_scale(
                 s.upper(),
                 scale_map[s],
-                emb=emb,
                 base_url=args.base_url,
                 model=args.model,
                 max_model_len=args.max_model_len,
