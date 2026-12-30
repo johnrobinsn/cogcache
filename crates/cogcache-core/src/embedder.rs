@@ -10,12 +10,15 @@ pub trait Embedder: Send + Sync {
 pub mod onnx_embedder {
     use super::*;
     use ndarray::Array2;
-    use once_cell::sync::OnceCell;
+    use once_cell::sync::{Lazy, OnceCell};
     use ort::environment::Environment;
     use ort::session::{builder::GraphOptimizationLevel, Session};
     use ort::value::Tensor;
+    use std::sync::Arc;
 
     static ORT_ENV: OnceCell<Environment> = OnceCell::new();
+    static SHARED_DEFAULT_EMBEDDER: Lazy<Mutex<Option<Arc<dyn Embedder>>>> =
+        Lazy::new(|| Mutex::new(None));
 
     fn get_ort_env() -> Result<&'static Environment> {
         ORT_ENV.get_or_try_init(|| {
@@ -167,6 +170,18 @@ pub mod onnx_embedder {
     }
 
     impl OnnxEmbeddingGemma2 {
+        /// Returns a process-wide shared default CPU ONNX embedder (`0 MB` GPU VRAM).
+        /// Loaded lazily on first call and shared across all `CogCacheStore` / `CogCacheManager` instances.
+        pub fn shared_default() -> Result<Arc<dyn Embedder>> {
+            let mut guard = SHARED_DEFAULT_EMBEDDER.lock().unwrap();
+            if let Some(ref emb) = *guard {
+                return Ok(Arc::clone(emb));
+            }
+            let loaded: Arc<dyn Embedder> = Arc::new(Self::load(OnnxEmbedderConfig::default())?);
+            *guard = Some(Arc::clone(&loaded));
+            Ok(loaded)
+        }
+
         pub fn load(cfg: OnnxEmbedderConfig) -> Result<Self> {
             let base_dir = if let Some(ref local) = cfg.local_dir {
                 local.clone()

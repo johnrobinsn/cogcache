@@ -33,6 +33,13 @@ impl CogCacheManager {
         }
     }
 
+    /// Create a multi-session manager backed by the process-wide shared CPU ONNX embedder.
+    #[cfg(feature = "onnx")]
+    pub fn new_default(default_cfg: CogCacheConfig, max_sessions: usize) -> Result<Self> {
+        let emb = crate::embedder::onnx_embedder::OnnxEmbeddingGemma2::shared_default()?;
+        Ok(Self::new(default_cfg, Some(emb), max_sessions))
+    }
+
     pub fn get_or_create(&self, session_id: &str) -> Result<Arc<CogCacheStore>> {
         let mut map = self.sessions.lock().unwrap();
         if let Some(entry) = map.get_mut(session_id) {

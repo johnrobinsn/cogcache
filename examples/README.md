@@ -4,23 +4,23 @@ Runnable end-to-end examples showing how to wire the native Rust **`cogcache`** 
 
 | File | Stack | What it shows |
 | :--- | :--- | :--- |
-| [vllm_agent.py](vllm_agent.py) | Python (stdlib `urllib` + Rust `cogcache`, zero PyTorch) | Full multi-turn OpenAI tool-calling loop (`l3_search` + `l3_read_neighbors` + pinned L2 timeline) over an ephemeral `:memory:` store against any OpenAI-compatible server (`vLLM`, `llama-server`, etc.) |
+| [vllm_agent.py](vllm_agent.py) | Python (stdlib `urllib` + Rust `cogcache`, zero PyTorch) | Full multi-turn OpenAI tool-calling loop (`search` + `expand` + pinned outline note) over an ephemeral `:memory:` store against any OpenAI-compatible server (`vLLM`, `llama-server`, etc.) |
 | [benchmark_4m.py](benchmark_4m.py) | Python (stdlib `urllib` + Rust `cogcache`, zero PyTorch) | Progressive **`32K → 115K → 512K → 1M → 4M`** live scaling benchmark comparing native Full KV (up to `128K` ceiling) against Rust `CogCache` on 6 superseded, 2-hop, mid-stream, and zero-overlap semantic tasks (plus `--no-llm` CPU-only mode) |
-| [c_smoke.c](c_smoke.c) | Pure C11 (`cogcache.h` + `libcogcache_ffi`, zero Python) | In-memory L2 + L3 ingestion, CPU ONNX hybrid search, neighbor expansion, FIFO eviction, and portable byte-snapshot serialization |
+| [c_smoke.c](c_smoke.c) | Pure C11 (`cogcache.h` + `libcogcache_ffi`, zero Python) | In-memory working notes + paged ingest, shared CPU ONNX hybrid search, span expansion, and portable byte-snapshot serialization |
 
 ---
 
 ## Important Caveat: Tool-Calling Model Quality
 
-CogCache supports two retrieval modes:
+CogCache supports two retrieval modes through the unified `search(...)` API:
 
-1. **Active Page-Fault Tools (`l3_search` + `l3_read_neighbors`) — Recommended for strong tool-calling models:**
-   The model sees a tiny pinned L2 structural outline (~350 tokens) and actively calls `l3_search(query)` and `l3_read_neighbors(cid, before, after)` to page evicted spans back into L1 on demand.
+1. **Active Page-Fault Tools (`search` + `expand`) — Recommended for strong tool-calling models:**
+   The model sees a tiny pinned outline note (~350 tokens) and actively calls `search(query)` and `expand(cid, before, after)` to page evicted spans back into active context on demand.
    **Caveat:** Active tool calling requires a model with reliable native function calling and disciplined search behavior.
    - **Too weak (`< 3B` / weak tool callers):** In our tests, `google/gemma-4-E2B-it` (`2.3B` effective) over-searched on `88%` of questions and occasionally hallucinated invalid chunk IDs, *dropping* LoCoMo accuracy from `47%` (passive) to `39%` (tools).
    - **Works well (`>= 4B` strong native tool callers):** **`google/gemma-4-E4B-it`** (`4.5B` effective, Apache 2.0), **`Qwen/Qwen3.5-4B`** (with `qwen3_coder` tool parser), and RLVR-trained tool models like **`CogCore-Qwen3.5-4B-v91`** (as well as larger 14B–31B+ / frontier API models) issue surgical, low-turn queries and match or beat native `128K–256K` Full KV at `5×–89×` less KV-cache VRAM.
-2. **Passive Pre-Retrieval (`store.search_adaptive(...)`) — Fallback for non-tool-calling / small models:**
-   If your target model does not support reliable function calling, skip tool definitions and inject `store.search_adaptive(question, mode="hybrid", max_anchors=6, neighbor_radius=1)` directly into the prompt (this is still enough for `100%` Recall@6 on `NoLiMa` and `96%` on `TTL-Bank77`).
+2. **Passive Pre-Retrieval (`store.search(..., window=1, max_chars=..., best_last=True)`) — Fallback for non-tool-calling / small models:**
+   If your target model does not support reliable function calling, skip tool definitions and inject `store.search(question, top_k=6, window=1, max_chars=6000, best_last=True)` directly into the prompt (this is still enough for `100%` Recall@6 on `NoLiMa` and `96%` on `TTL-Bank77`).
 
 ---
 
@@ -52,13 +52,13 @@ python3 examples/vllm_agent.py --base-url http://127.0.0.1:8199 --model gemma4-e
 
 Expected output (verified live on `google/gemma-4-E4B-it` with CPU Q4 ONNX embeddings):
 ```text
-1) Loading CPU ONNX EmbeddingGemma-2 (auto-downloads from HuggingFace, 0 MB GPU VRAM)...
-2) Ingesting 200-session synthetic history into ephemeral :memory: CogCache...
+1) Opening ephemeral :memory: CogCache (auto-loads shared CPU ONNX EmbeddingGemma-2, 0 MB GPU VRAM)...
+2) Ingesting 200-session synthetic history...
    Ingested 200 chunks | :memory: DB = 0.56 MB
 
 3) Asking gemma4-e4b: What is the FINAL launch codename of Maya's mentor's secret project?
    Answer:      Project Solaris-7
-   Tool trace:  ["l3_search('Maya mentor secret project codename')", 'FINAL:Project Solaris-7']
+   Tool trace:  ["search('Maya mentor secret project codename')", 'FINAL:Project Solaris-7']
    Peak tokens: 2,114 | Wall: 32.86s
 ```
 
@@ -102,7 +102,7 @@ Evaluated end-to-end using [vllm_agent.py](vllm_agent.py) + the native Rust `cog
 | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :--- |
 | **NoLiMa Zero-Overlap `32K`** | `21K` tok | `80.0%` (`232s`) | **`85.0%`** (`149s`) | `367.9 MB` | **`35.8 MB`** | **`10.3×`** | `100%` Recall@6, `1.14 MB` RAM |
 | **NoLiMa Zero-Overlap `100K`** | `64K` tok | `90.0%` (`190s`) | **`90.0%`** (`153s`) | `1,066.3 MB` | **`35.0 MB`** | **`30.5×`** | `100%` Recall@6, `3.24 MB` RAM |
-| **LoCoMo-MC10** (`n=100`, Tool-Cold) | `~25K` tok | **`71.0%`** (`2,857s`) | **`69.0%`** (`2,567s`) | `399.5 MB` | **`86.9 MB`** | **`4.6×`** | `0` trunc vs `8`; `adversarial=85% vs 60%`, `temporal=55% vs 45%` (`115` searches, `15` neighbor reads) |
+| **LoCoMo-MC10** (`n=100`, Tool-Cold) | `~25K` tok | **`71.0%`** (`2,857s`) | **`69.0%`** (`2,567s`) | `399.5 MB` | **`86.9 MB`** | **`4.6×`** | `0` trunc vs `8`; `adversarial=85% vs 60%`, `temporal=55% vs 45%` (`115` searches, `15` expand reads) |
 | **MemoryAgentBench `CR-SH 64K`** (Tools, `n=25`) | `78K` tok | `64.0%` (`426s`) | **`88.0%`** (`290s`) | `1,304.4 MB` | **`41.9 MB`** | **`31.1×`** | **`+24 pts`** on superseded facts; `0` trunc vs `5`; `2.27 MB` RAM |
 | **MemoryAgentBench `TTL-Bank77 100K`** (`n=25`) | `120K` tok | `88.0%` (`27s`) | **`96.0%`** (`88s`) | `1,981.2 MB` | **`22.3 MB`** | **`88.8×`** | **`+8 pts`** on 5,900-shot ICL; `6.15 MB` RAM |
 | **5-Benchmark Mean** | `21K–120K` | **`78.6%`** | **`85.6%` (`+7.0`)** | **`1,023.9 MB`** | **`44.4 MB`** | **`23.1×` avg** | Faster on 4/5 splits; `0 MB` embedder VRAM |
@@ -111,11 +111,11 @@ Evaluated end-to-end using [vllm_agent.py](vllm_agent.py) + the native Rust `cog
 
 ### Large-Codebase Benchmarks: `LongCodeQA` (`32K → 1M`) & `RepoQA` (6 Languages) on `google/gemma-4-E4B-it`
 
-Replacing the L2 timeline with a zero-LLM-cost **L2 Repo Map** (file paths, `cid` ranges, and top-level `def`/`class`/`fn`/`struct`/`func` symbols extracted on ingest) turns `CogCache` into a self-contained semantic + lexical codebase memory engine:
+Replacing the outline note with a zero-LLM-cost **Repo Map note** (file paths, `cid` ranges, and top-level `def`/`class`/`fn`/`struct`/`func` symbols extracted on ingest) turns `CogCache` into a self-contained semantic + lexical codebase memory engine:
 
 #### `LongCodeQA` (`Steefano/LCB`, `n=150` real GitHub repo MCQs across 13 open-source repos)
 
-| Repo Scale (`n=25` each) | Real Repos | No-Context Control | `Gemma 4 E4B` **Full KV (`128K`)** | **Rust `CogCache` + L2 Repo Map** | Full KV VRAM | `CogCache` KV VRAM | Host RAM |
+| Repo Scale (`n=25` each) | Real Repos | No-Context Control | `Gemma 4 E4B` **Full KV (`128K`)** | **Rust `CogCache` + Repo Map** | Full KV VRAM | `CogCache` KV VRAM | Host RAM |
 | :--- | :--- | :---: | :---: | :---: | :---: | :---: | :---: |
 | **`32K`** (`27K` tok) | `decorator` | `40.0%` | `44.0%` (`86s`) | **`56.0%` (+12.0)** | `478.6 MB` | **`78.5 MB`** (`6.1×` less) | `1.05 MB` |
 | **`64K`** (`57K` tok) | `h11`, `toolbelt`, `requests-oauthlib` | `28.0%` | `44.0%` (`147s`) | **`64.0%` (+20.0)** | `975.0 MB` | **`95.6 MB`** (`10.2×` less) | `1.17 MB` |
@@ -132,7 +132,7 @@ Replacing the L2 timeline with a zero-LLM-cost **L2 Repo Map** (file paths, `cid
 | **Fits `128K` (`75K–270K` chars)** | `marshmallow`, `uvw`, `retrofit`, `express`, `tokio-rs/tracing`, `nsq` | `73.3%` fn / `76.7%` file (`883 MB` KV) | **`90.0%` fn (`+16.7`) / `96.7%` file (`+20.0`)** (`82 MB` KV, `1.17 MB` RAM) | **`10.8×`** |
 | **Exceeds `128K` (`407K–757K` chars)** | `poetry`, `polybar`, `gctoolkit`, `openai-node`, `helix`, `frp` | *OOC (`>128K` ceiling)* | **`63.3%` fn / `83.3%` file** (`98 MB` KV, `1.67 MB` RAM) | **∞** |
 
-*(Note on indexing time: in normal incremental agentic/chat usage, only a few chunks spill out of L1 per turn — `~40–150 ms` on CPU, invisible alongside LLM generation. The benchmark's cold-start dense indexing of an entire `1M`-token repo from scratch is a one-time worst case amortized across queries, checkpointable via `snapshot_bytes()`, or avoidable via instant FTS5 ingest [`2.2s` @ `4M` tok] + background dense backfill / optional GPU ONNX EP.)*
+*(Note on indexing time: in normal incremental agentic/chat usage, only a few chunks spill out of active context per turn — `~40–150 ms` on CPU, invisible alongside LLM generation. The benchmark's cold-start dense indexing of an entire `1M`-token repo from scratch is a one-time worst case amortized across queries, checkpointable via `snapshot()`, or avoidable via instant FTS5 ingest [`2.2s` @ `4M` tok] + background dense backfill / optional GPU ONNX EP.)*
 
 ### Reference: `Qwen3.5-4B` & `CogCore-Qwen3.5-4B-v91` (`256K` Full KV vs. `CogCache` Tools)
 
