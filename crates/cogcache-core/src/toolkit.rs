@@ -587,7 +587,7 @@ impl CogCacheToolKit {
                     let rad = self.cfg.auto_expand_top.min(self.cfg.max_expand_radius);
                     let nb = self.store.expand(cid, rad, rad, remaining)?;
                     let (expanded_lo, expanded_hi, expanded_text) =
-                        if let Some(base) = self.cfg.source_prefix.as_deref() {
+                        if let Some(base) = eff_prefix {
                             let scoped: Vec<_> = nb
                                 .chunks
                                 .iter()
@@ -653,27 +653,30 @@ impl CogCacheToolKit {
 
         // Enforce harness source_prefix scope on expand as well if configured
         if let Some(base) = self.cfg.source_prefix.as_deref() {
-            let scoped_parts: Vec<String> = nb
+            let scoped: Vec<_> = nb
                 .chunks
                 .iter()
                 .filter(|ch| ch.source.starts_with(base))
-                .map(|ch| format!("[cid={}] {}", ch.cid, ch.text))
                 .collect();
-            if scoped_parts.is_empty() {
+            if scoped.is_empty() {
                 return Ok(format!(
                     "Error: cid={cid} is outside allowed scope '{base}'."
                 ));
             }
+            let scoped_lo = scoped.first().map(|c| c.cid).unwrap_or(nb.cid_lo);
+            let scoped_hi = scoped.last().map(|c| c.cid).unwrap_or(nb.cid_hi);
+            let scoped_parts: Vec<String> = scoped
+                .iter()
+                .map(|ch| format!("[cid={}] {}", ch.cid, ch.text))
+                .collect();
             {
                 let mut st = self.state.lock().unwrap();
-                for ch in nb.chunks.iter().filter(|ch| ch.source.starts_with(base)) {
+                for ch in &scoped {
                     st.seen_cids.insert(ch.cid);
                 }
             }
             let out = format!(
-                "[Chunks cid {}..{} of {max_cid}]\n{}",
-                nb.cid_lo,
-                nb.cid_hi,
+                "[Chunks cid {scoped_lo}..{scoped_hi} of {max_cid}]\n{}",
                 scoped_parts.join("\n")
             );
             return Ok(truncate_chars(&out, self.cfg.max_tool_chars));

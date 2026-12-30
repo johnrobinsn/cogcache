@@ -14,8 +14,8 @@ Runnable end-to-end examples showing how to wire the native Rust **`cogcache`** 
 
 CogCache supports two retrieval modes through the unified `search(...)` API:
 
-1. **Active Page-Fault Tools (`search` + `expand`) — Recommended for strong tool-calling models:**
-   The model sees a tiny pinned outline note (~350 tokens) and actively calls `search(query)` and `expand(cid, before, after)` to page evicted spans back into active context on demand.
+1. **Active Page-Fault Tools (`memory_search` + `memory_expand`) — Recommended for strong tool-calling models:**
+   The model sees a tiny pinned outline note (~350 tokens) and actively calls `memory_search(query)` and `memory_expand(cid, before, after)` to page evicted spans back into active context on demand.
    **Caveat:** Active tool calling requires a model with reliable native function calling and disciplined search behavior.
    - **Too weak (`< 3B` / weak tool callers):** In our tests, `google/gemma-4-E2B-it` (`2.3B` effective) over-searched on `88%` of questions and occasionally hallucinated invalid chunk IDs, *dropping* LoCoMo accuracy from `47%` (passive) to `39%` (tools).
    - **Works well (`>= 4B` strong native tool callers):** **`google/gemma-4-E4B-it`** (`4.5B` effective, Apache 2.0), **`Qwen/Qwen3.5-4B`** (with `qwen3_coder` tool parser), and RLVR-trained tool models like **`CogCore-Qwen3.5-4B-v91`** (as well as larger 14B–31B+ / frontier API models) issue surgical, low-turn queries and match or beat native `128K–256K` Full KV at `5×–89×` less KV-cache VRAM.
@@ -58,7 +58,7 @@ Expected output (verified live on `google/gemma-4-E4B-it` with CPU Q4 ONNX embed
 
 3) Asking gemma4-e4b: What is the FINAL launch codename of Maya's mentor's secret project?
    Answer:      Project Solaris-7
-   Tool trace:  ["search('Maya mentor secret project codename')", 'FINAL:Project Solaris-7']
+   Tool trace:  ["memory_search('Maya mentor secret project codename')", 'FINAL:Project Solaris-7']
    Peak tokens: 2,114 | Wall: 32.86s
 ```
 

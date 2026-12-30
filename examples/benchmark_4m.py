@@ -344,8 +344,8 @@ def run_scale(
     def _cc(task: dict[str, Any]) -> tuple[bool, dict[str, Any]]:
         q_blk = (
             f"{task['question']}\n"
-            "Note: For multi-hop questions, run a second search for the intermediate entity/shard. "
-            "For superseded policies or split revisions, check for higher-cid updates or call expand."
+            "Note: For multi-hop questions, run a second memory_search for the intermediate entity/shard. "
+            "For superseded policies or split revisions, check for higher-cid updates or call memory_expand."
         )
         res = ask_with_cogcache(
             cc,

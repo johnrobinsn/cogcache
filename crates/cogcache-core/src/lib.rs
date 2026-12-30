@@ -714,7 +714,8 @@ mod tests {
             .unwrap();
         assert!(r_unp.contains("search('port 8942'):"));
 
-        // Verify source_prefix prevents auto_expand_top from leaking neighboring chunks from other sources
+        // Verify both harness source_prefix and per-call source_prefix prevent auto_expand_top
+        // and expand() from leaking neighboring chunks or out-of-scope cid bounds
         store
             .ingest(
                 "secret-other-source-token-991",
@@ -741,6 +742,43 @@ mod tests {
         assert!(
             !r_scoped.contains("secret-other-source-token-991"),
             "auto_expand_top leaked out-of-scope chunk: {r_scoped}"
+        );
+        assert!(
+            r_scoped.contains("[Expanded cid 2..4 of 5]"),
+            "expected scoped auto-expand cid bounds 2..4: {r_scoped}"
+        );
+        let exp_scoped = tk_scoped
+            .call("memory_expand", r#"{"cid":4,"before":1,"after":2}"#)
+            .unwrap();
+        assert!(
+            exp_scoped.contains("[Chunks cid 3..4 of 5]"),
+            "expected scoped expand header 3..4 without leaking cid 5: {exp_scoped}"
+        );
+        assert!(!exp_scoped.contains("secret-other-source-token-991"));
+
+        // Per-call source_prefix (with cfg.source_prefix = None) also scopes auto_expand_top
+        let tk_call_scoped = CogCacheToolKit::new(
+            std::sync::Arc::clone(&store),
+            ToolKitConfig {
+                auto_expand_top: 2,
+                search_mode: "bm25".into(),
+                source_prefix: None,
+                ..Default::default()
+            },
+        );
+        let r_call_scoped = tk_call_scoped
+            .call(
+                "memory_search",
+                r#"{"query":"verified latency","top_k":2,"source_prefix":"chat"}"#,
+            )
+            .unwrap();
+        assert!(
+            !r_call_scoped.contains("secret-other-source-token-991"),
+            "per-call source_prefix leaked out-of-scope chunk during auto_expand_top: {r_call_scoped}"
+        );
+        assert!(
+            r_call_scoped.contains("[Expanded cid 2..4 of 5]"),
+            "expected scoped per-call auto-expand cid bounds 2..4: {r_call_scoped}"
         );
     }
 }
