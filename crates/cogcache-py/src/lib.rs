@@ -466,7 +466,8 @@ impl PyCogCache {
         snippet_chars=320,
         source_prefix=None,
         recency_weight=None,
-        max_prompt_notes=16
+        max_prompt_notes=16,
+        tool_prefix="memory_"
     ))]
     #[allow(clippy::too_many_arguments)]
     fn toolkit(
@@ -481,8 +482,10 @@ impl PyCogCache {
         source_prefix: Option<String>,
         recency_weight: Option<f64>,
         max_prompt_notes: usize,
+        tool_prefix: &str,
     ) -> PyToolKit {
         let cfg = ToolKitConfig {
+            tool_prefix: tool_prefix.to_string(),
             include_notes,
             auto_expand_top,
             max_tool_chars,
@@ -519,7 +522,8 @@ impl PyToolKit {
         snippet_chars=320,
         source_prefix=None,
         recency_weight=None,
-        max_prompt_notes=16
+        max_prompt_notes=16,
+        tool_prefix="memory_"
     ))]
     #[allow(clippy::too_many_arguments)]
     fn new(
@@ -534,6 +538,7 @@ impl PyToolKit {
         source_prefix: Option<String>,
         recency_weight: Option<f64>,
         max_prompt_notes: usize,
+        tool_prefix: &str,
     ) -> Self {
         store.toolkit(
             include_notes,
@@ -546,7 +551,16 @@ impl PyToolKit {
             source_prefix,
             recency_weight,
             max_prompt_notes,
+            tool_prefix,
         )
+    }
+
+    fn tool_names(&self) -> Vec<String> {
+        self.inner.tool_names()
+    }
+
+    fn handles_tool(&self, name: &str) -> bool {
+        self.inner.handles_tool(name)
     }
 
     /// Return native Python tool schemas (`list[dict]`) for `"openai"`, `"anthropic"`, or `"mcp"`.

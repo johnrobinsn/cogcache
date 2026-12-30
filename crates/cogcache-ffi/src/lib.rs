@@ -610,6 +610,17 @@ pub extern "C" fn cogcache_toolkit_new(
     auto_expand_top: i32,
     max_tool_chars: i32,
 ) -> *mut CogCacheToolKitHandle {
+    cogcache_toolkit_new_with_prefix(cc, include_notes, auto_expand_top, max_tool_chars, ptr::null())
+}
+
+#[no_mangle]
+pub extern "C" fn cogcache_toolkit_new_with_prefix(
+    cc: *const CogCacheHandle,
+    include_notes: bool,
+    auto_expand_top: i32,
+    max_tool_chars: i32,
+    tool_prefix: *const c_char,
+) -> *mut CogCacheToolKitHandle {
     clear_last_error();
     if cc.is_null() {
         set_last_error("null CogCacheHandle");
@@ -621,6 +632,9 @@ pub extern "C" fn cogcache_toolkit_new(
     cfg.auto_expand_top = auto_expand_top.max(0) as usize;
     if max_tool_chars > 0 {
         cfg.max_tool_chars = max_tool_chars as usize;
+    }
+    if let Some(p) = cstr_opt(tool_prefix) {
+        cfg.tool_prefix = p.to_string();
     }
     Box::into_raw(Box::new(CogCacheToolKitHandle {
         toolkit: CogCacheToolKit::new(store, cfg),
@@ -634,6 +648,20 @@ pub extern "C" fn cogcache_toolkit_close(tk: *mut CogCacheToolKitHandle) {
             drop(Box::from_raw(tk));
         }
     }
+}
+
+#[no_mangle]
+pub extern "C" fn cogcache_toolkit_handles_tool(
+    tk: *const CogCacheToolKitHandle,
+    tool_name: *const c_char,
+) -> bool {
+    if tk.is_null() {
+        return false;
+    }
+    let Some(name) = cstr_opt(tool_name) else {
+        return false;
+    };
+    unsafe { (*tk).toolkit.handles_tool(name) }
 }
 
 #[no_mangle]

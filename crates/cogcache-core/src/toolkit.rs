@@ -5,9 +5,19 @@ use serde_json::{json, Value};
 use std::collections::HashSet;
 use std::sync::{Arc, Mutex};
 
+fn default_tool_prefix() -> String {
+    "memory_".to_string()
+}
+
 /// Configuration for [`CogCacheToolKit`], controlling exposed LLM tools and L1 safety guardrails.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ToolKitConfig {
+    /// Prefix prepended to all exposed tool names (default `"memory_"` → `memory_search`,
+    /// `memory_expand`, `memory_save_note`, `memory_get_note`, `memory_archive_note`).
+    /// Prevents name collisions with `grep` / `web_search` in multi-tool coding agents.
+    /// Set to `""` to expose unprefixed names (`search`, `expand`, ...).
+    #[serde(default = "default_tool_prefix")]
+    pub tool_prefix: String,
     /// Expose working-note tools (`save_note`, `get_note`, `archive_note`) alongside `search` & `expand`.
     pub include_notes: bool,
     /// Automatically expand the top unseen search hit by ±N neighboring chunks (`0` disables auto-expand).
@@ -33,6 +43,7 @@ pub struct ToolKitConfig {
 impl Default for ToolKitConfig {
     fn default() -> Self {
         Self {
+            tool_prefix: default_tool_prefix(),
             include_notes: false,
             auto_expand_top: 1,
             max_tool_chars: 4_000,
@@ -129,6 +140,45 @@ impl CogCacheToolKit {
         &self.cfg
     }
 
+    fn tool_name(&self, base: &str) -> String {
+        let p = self.cfg.tool_prefix.trim();
+        if p.is_empty() {
+            base.to_string()
+        } else {
+            format!("{p}{base}")
+        }
+    }
+
+    fn strip_tool_prefix<'a>(&self, name: &'a str) -> Option<&'a str> {
+        let trimmed = name.trim();
+        let p = self.cfg.tool_prefix.trim();
+        if p.is_empty() {
+            Some(trimmed)
+        } else {
+            trimmed.strip_prefix(p)
+        }
+    }
+
+    /// Return the exact list of tool names exposed by this toolkit (with `tool_prefix` applied).
+    pub fn tool_names(&self) -> Vec<String> {
+        let mut names = vec![self.tool_name("search"), self.tool_name("expand")];
+        if self.cfg.include_notes {
+            names.push(self.tool_name("save_note"));
+            names.push(self.tool_name("get_note"));
+            names.push(self.tool_name("archive_note"));
+        }
+        names
+    }
+
+    /// Return `true` if `name` matches one of the currently enabled tools on this toolkit.
+    pub fn handles_tool(&self, name: &str) -> bool {
+        match self.strip_tool_prefix(name) {
+            Some("search" | "expand") => true,
+            Some("save_note" | "get_note" | "archive_note") => self.cfg.include_notes,
+            _ => false,
+        }
+    }
+
     /// Clear per-turn `seen_cids` and advance `turn_seq` by 1. Call between user turns.
     pub fn next_turn(&self) -> i64 {
         let mut st = self.state.lock().unwrap();
@@ -160,12 +210,14 @@ impl CogCacheToolKit {
     }
 
     /// Return the raw tool descriptors `(name, description, json_schema_parameters)`.
-    fn tool_specs(&self) -> Vec<(&'static str, String, Value)> {
+    fn tool_specs(&self) -> Vec<(String, String, Value)> {
         let max_k = self.cfg.max_top_k.max(1);
         let max_r = self.cfg.max_expand_radius.max(1);
+        let search_name = self.tool_name("search");
+        let expand_name = self.tool_name("expand");
         let mut specs = vec![
             (
-                "search",
+                search_name.clone(),
                 "Search paged virtual memory using hybrid keyword + semantic search. Returns matching chunk IDs ([cid=N/total]) and excerpts (plus surrounding context for the top new hit).".to_string(),
                 json!({
                     "type": "object",
@@ -187,14 +239,14 @@ impl CogCacheToolKit {
                 }),
             ),
             (
-                "expand",
+                expand_name,
                 "Read contiguous chunks immediately before and after a specific chunk ID (cid) from paged memory to inspect surrounding turns, dates, or code lines.".to_string(),
                 json!({
                     "type": "object",
                     "properties": {
                         "cid": {
                             "type": "integer",
-                            "description": "Integer chunk ID (cid) returned by search() or the outline."
+                            "description": format!("Integer chunk ID (cid) returned by {search_name}() or the outline.")
                         },
                         "before": {
                             "type": "integer",
@@ -212,7 +264,7 @@ impl CogCacheToolKit {
 
         if self.cfg.include_notes {
             specs.push((
-                "save_note",
+                self.tool_name("save_note"),
                 "Create or update a canonical working note (exempt from FIFO eviction). Reuse an existing key to supersede outdated facts.".to_string(),
                 json!({
                     "type": "object",
@@ -244,7 +296,7 @@ impl CogCacheToolKit {
                 }),
             ));
             specs.push((
-                "get_note",
+                self.tool_name("get_note"),
                 "Read the full body of a working note by key (or pass an empty key to list active notes).".to_string(),
                 json!({
                     "type": "object",
@@ -258,7 +310,7 @@ impl CogCacheToolKit {
                 }),
             ));
             specs.push((
-                "archive_note",
+                self.tool_name("archive_note"),
                 "Mark a working note as 'superseded' or 'archived' so it no longer clutters active context while remaining searchable.".to_string(),
                 json!({
                     "type": "object",
@@ -345,14 +397,19 @@ impl CogCacheToolKit {
         let max_cid = (st.next_cid - 1).max(0);
         let mut sections: Vec<String> = Vec::new();
 
-        let mut instr = String::from(
+        let search_name = self.tool_name("search");
+        let expand_name = self.tool_name("expand");
+        let mut instr = format!(
             "You have CogCache virtual memory over long history and documents.\n\
-             Use `search(query)` to locate relevant chunks and `expand(cid, before, after)` to read surrounding context.",
+             Use `{search_name}(query)` to locate relevant chunks and `{expand_name}(cid, before, after)` to read surrounding context."
         );
         if self.cfg.include_notes {
-            instr.push_str(
-                "\nUse `save_note`, `get_note`, and `archive_note` to maintain canonical working notes across turns.",
-            );
+            let save_name = self.tool_name("save_note");
+            let get_name = self.tool_name("get_note");
+            let archive_name = self.tool_name("archive_note");
+            instr.push_str(&format!(
+                "\nUse `{save_name}`, `{get_name}`, and `{archive_name}` to maintain canonical working notes across turns."
+            ));
         }
         if max_cid > 0 {
             instr.push_str(&format!(
@@ -415,20 +472,17 @@ impl CogCacheToolKit {
                 "Error: arguments for tool '{name}' must be a JSON object."
             ));
         }
-        match name.trim() {
-            "search" => self.handle_search(args),
-            "expand" => self.handle_expand(args),
-            "save_note" if self.cfg.include_notes => self.handle_save_note(args),
-            "get_note" if self.cfg.include_notes => self.handle_get_note(args),
-            "archive_note" if self.cfg.include_notes => self.handle_archive_note(args),
-            other => {
-                let avail = if self.cfg.include_notes {
-                    "search, expand, save_note, get_note, archive_note"
-                } else {
-                    "search, expand"
-                };
+        match self.strip_tool_prefix(name) {
+            Some("search") => self.handle_search(args),
+            Some("expand") => self.handle_expand(args),
+            Some("save_note") if self.cfg.include_notes => self.handle_save_note(args),
+            Some("get_note") if self.cfg.include_notes => self.handle_get_note(args),
+            Some("archive_note") if self.cfg.include_notes => self.handle_archive_note(args),
+            _ => {
+                let avail = self.tool_names().join(", ");
                 Ok(format!(
-                    "Error: unknown tool '{other}'. Available tools: {avail}."
+                    "Error: unknown tool '{}'. Available tools: {avail}.",
+                    name.trim()
                 ))
             }
         }
@@ -489,9 +543,10 @@ impl CogCacheToolKit {
             },
         )?;
 
+        let search_name = self.tool_name("search");
         if hits.is_empty() {
             return Ok(format!(
-                "search('{query}'): (no matches in 1..{max_cid}). Try broader keywords or different terms."
+                "{search_name}('{query}'): (no matches in 1..{max_cid}). Try broader keywords or different terms."
             ));
         }
 
@@ -522,7 +577,7 @@ impl CogCacheToolKit {
             }
         }
 
-        let mut out = format!("search('{query}'):\n{}", lines.join("\n"));
+        let mut out = format!("{search_name}('{query}'):\n{}", lines.join("\n"));
 
         if self.cfg.auto_expand_top > 0 {
             if let Some(cid) = top_new {
@@ -531,16 +586,35 @@ impl CogCacheToolKit {
                 if remaining >= 256 {
                     let rad = self.cfg.auto_expand_top.min(self.cfg.max_expand_radius);
                     let nb = self.store.expand(cid, rad, rad, remaining)?;
-                    {
-                        let mut st = self.state.lock().unwrap();
-                        for ch in &nb.chunks {
-                            st.seen_cids.insert(ch.cid);
-                        }
-                    }
-                    if !nb.text.is_empty() {
+                    let (expanded_lo, expanded_hi, expanded_text) =
+                        if let Some(base) = eff_prefix {
+                            let scoped: Vec<_> = nb
+                                .chunks
+                                .iter()
+                                .filter(|ch| ch.source.starts_with(base))
+                                .collect();
+                            let mut st = self.state.lock().unwrap();
+                            for ch in &scoped {
+                                st.seen_cids.insert(ch.cid);
+                            }
+                            let lo = scoped.first().map(|c| c.cid).unwrap_or(nb.cid_lo);
+                            let hi = scoped.last().map(|c| c.cid).unwrap_or(nb.cid_hi);
+                            let body = scoped
+                                .iter()
+                                .map(|ch| format!("[cid={}] {}", ch.cid, ch.text))
+                                .collect::<Vec<_>>()
+                                .join("\n");
+                            (lo, hi, body)
+                        } else {
+                            let mut st = self.state.lock().unwrap();
+                            for ch in &nb.chunks {
+                                st.seen_cids.insert(ch.cid);
+                            }
+                            (nb.cid_lo, nb.cid_hi, nb.text)
+                        };
+                    if !expanded_text.is_empty() {
                         out.push_str(&format!(
-                            "\n\n[Expanded cid {}..{} of {max_cid}]\n{}",
-                            nb.cid_lo, nb.cid_hi, nb.text
+                            "\n\n[Expanded cid {expanded_lo}..{expanded_hi} of {max_cid}]\n{expanded_text}"
                         ));
                     }
                 }
@@ -563,8 +637,9 @@ impl CogCacheToolKit {
 
         let cid = extract_int(args.get("cid"), -1);
         if cid < 1 || cid > max_cid {
+            let search_name = self.tool_name("search");
             return Ok(format!(
-                "Error: cid={cid} is out of valid range 1..{max_cid}. Call search() first to find valid chunk IDs."
+                "Error: cid={cid} is out of valid range 1..{max_cid}. Call {search_name}() first to find valid chunk IDs."
             ));
         }
 
@@ -578,27 +653,30 @@ impl CogCacheToolKit {
 
         // Enforce harness source_prefix scope on expand as well if configured
         if let Some(base) = self.cfg.source_prefix.as_deref() {
-            let scoped_parts: Vec<String> = nb
+            let scoped: Vec<_> = nb
                 .chunks
                 .iter()
                 .filter(|ch| ch.source.starts_with(base))
-                .map(|ch| format!("[cid={}] {}", ch.cid, ch.text))
                 .collect();
-            if scoped_parts.is_empty() {
+            if scoped.is_empty() {
                 return Ok(format!(
                     "Error: cid={cid} is outside allowed scope '{base}'."
                 ));
             }
+            let scoped_lo = scoped.first().map(|c| c.cid).unwrap_or(nb.cid_lo);
+            let scoped_hi = scoped.last().map(|c| c.cid).unwrap_or(nb.cid_hi);
+            let scoped_parts: Vec<String> = scoped
+                .iter()
+                .map(|ch| format!("[cid={}] {}", ch.cid, ch.text))
+                .collect();
             {
                 let mut st = self.state.lock().unwrap();
-                for ch in nb.chunks.iter().filter(|ch| ch.source.starts_with(base)) {
+                for ch in &scoped {
                     st.seen_cids.insert(ch.cid);
                 }
             }
             let out = format!(
-                "[Chunks cid {}..{} of {max_cid}]\n{}",
-                nb.cid_lo,
-                nb.cid_hi,
+                "[Chunks cid {scoped_lo}..{scoped_hi} of {max_cid}]\n{}",
                 scoped_parts.join("\n")
             );
             return Ok(truncate_chars(&out, self.cfg.max_tool_chars));

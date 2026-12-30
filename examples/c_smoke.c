@@ -41,10 +41,12 @@ int main(void) {
 
     CogCacheToolKitHandle* tk = cogcache_toolkit_new(cc, true, 1, 4000);
     assert(tk != NULL);
+    assert(cogcache_toolkit_handles_tool(tk, "memory_search"));
+    assert(!cogcache_toolkit_handles_tool(tk, "search"));
     char* schemas = cogcache_toolkit_schemas_json(tk, "openai");
-    assert(schemas != NULL && strstr(schemas, "\"search\"") != NULL && strstr(schemas, "\"save_note\"") != NULL);
+    assert(schemas != NULL && strstr(schemas, "\"memory_search\"") != NULL && strstr(schemas, "\"memory_save_note\"") != NULL);
     cogcache_free_string(schemas);
-    char* tk_out = cogcache_toolkit_call(tk, "search", "{\"query\":\"Japanese train commute\",\"top_k\":2}");
+    char* tk_out = cogcache_toolkit_call(tk, "memory_search", "{\"query\":\"Japanese train commute\",\"top_k\":2}");
     assert(tk_out != NULL && strstr(tk_out, "Shibuya") != NULL);
     cogcache_free_string(tk_out);
     cogcache_toolkit_close(tk);
