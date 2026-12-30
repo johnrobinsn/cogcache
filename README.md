@@ -62,10 +62,10 @@ notes_md = cc.render_notes()
 snap = cc.snapshot()
 
 # Ready-to-wire LLM tool calling (OpenAI / vLLM / llama-server / Anthropic / MCP)
-tk = cc.toolkit(include_notes=True)
+tk = cc.toolkit(include_notes=True)          # default tool_prefix="memory_" -> memory_search, memory_expand, ...
 tools = tk.schemas("openai")                 # or "anthropic" / "mcp"
 sys_block = tk.system_prompt()               # tool guide + valid cid range + active notes + outline
-tool_out = tk.call("search", {"query": "telemetry port"})
+tool_out = tk.call("memory_search", {"query": "telemetry port"})
 ```
 
 ### Rust
@@ -124,7 +124,7 @@ cogcache_embedder_close(emb);
 | | `set_note_status(key, status) -> bool` / `delete_note(key) -> bool` | Lifecycle status (`"active"`, `"pinned"`, `"archived"`, `"superseded"`) or deletion |
 | | `render_notes(active_only=True, max_items=16) -> str` | Compact Markdown summary for prompt injection (`max_items=None` for unlimited) |
 | | `build_outline_note(key="outline", title="Memory Outline", max_entries=32) -> str` | Zero-LLM-cost structural skeleton saved as a pinned note |
-| **LLM ToolKit** | `cc.toolkit(include_notes=False, auto_expand_top=1, max_tool_chars=4000, ...)` | Returns a `ToolKit` with `schemas("openai"\|"anthropic"\|"mcp")`, `system_prompt()`, `call(name, args)`, `next_turn()`, `reset_seen()`, `stats()` |
+| **LLM ToolKit** | `cc.toolkit(include_notes=False, auto_expand_top=1, max_tool_chars=4000, tool_prefix="memory_", ...)` | Returns a `ToolKit` with `schemas("openai"\|"anthropic"\|"mcp")`, `tool_names()`, `handles_tool(name)`, `system_prompt()`, `call(name, args)`, `next_turn()`, `reset_seen()`, `stats()` |
 | **Maintenance** | `snapshot() -> bytes`, `stats() -> dict`, `evict_if_needed(batch_rows=4000)`, `checkpoint_wal()`, `set_max_mb(max_mb)`, `used_bytes()`, `disk_bytes()` | Serialization, telemetry, manual eviction/WAL control |
 
 ---

@@ -580,7 +580,7 @@ mod tests {
             .build_outline_note("outline", "Session Outline", 10)
             .unwrap();
 
-        // 1. Read-only toolkit (2 tools)
+        // 1. Read-only toolkit with default `"memory_"` prefix (2 tools)
         let tk_ro = CogCacheToolKit::new(
             std::sync::Arc::clone(&store),
             ToolKitConfig {
@@ -590,41 +590,61 @@ mod tests {
                 ..Default::default()
             },
         );
+        assert_eq!(tk_ro.tool_names(), vec!["memory_search", "memory_expand"]);
+        assert!(tk_ro.handles_tool("memory_search"));
+        assert!(tk_ro.handles_tool("memory_expand"));
+        assert!(!tk_ro.handles_tool("search"));
+        assert!(!tk_ro.handles_tool("memory_save_note"));
+
         let openai = tk_ro.schemas("openai").unwrap();
         assert_eq!(openai.as_array().unwrap().len(), 2);
         assert_eq!(openai[0]["type"], "function");
-        assert_eq!(openai[0]["function"]["name"], "search");
+        assert_eq!(openai[0]["function"]["name"], "memory_search");
+        assert_eq!(openai[1]["function"]["name"], "memory_expand");
 
         let anthropic = tk_ro.schemas("anthropic").unwrap();
-        assert_eq!(anthropic[0]["name"], "search");
+        assert_eq!(anthropic[0]["name"], "memory_search");
         assert!(anthropic[0].get("input_schema").is_some());
 
         let mcp = tk_ro.schemas("mcp").unwrap();
+        assert_eq!(mcp[1]["name"], "memory_expand");
         assert!(mcp[1].get("inputSchema").is_some());
 
-        // Calling a disabled note tool returns a self-correcting error string
-        let denied = tk_ro.call("save_note", r#"{"key":"k","title":"t","body":"b"}"#).unwrap();
+        // Calling a disabled note tool or unprefixed name returns a self-correcting error string
+        let denied = tk_ro
+            .call("memory_save_note", r#"{"key":"k","title":"t","body":"b"}"#)
+            .unwrap();
         assert!(denied.contains("unknown tool"));
+        let unprefixed = tk_ro.call("search", r#"{"query":"port 8942"}"#).unwrap();
+        assert!(unprefixed.contains("unknown tool") && unprefixed.contains("memory_search"));
 
         // First search returns fresh hits + auto-expands top unseen hit
-        let r1 = tk_ro.call("search", r#"{"query":"port 8942","top_k":3}"#).unwrap();
+        let r1 = tk_ro
+            .call("memory_search", r#"{"query":"port 8942","top_k":3}"#)
+            .unwrap();
         assert!(r1.contains("8942"), "r1={r1}");
+        assert!(r1.contains("memory_search('port 8942'):"), "r1={r1}");
         assert!(r1.contains("/4 | chat]"), "missing chronological cid/total framing: {r1}");
         assert!(r1.contains("[Expanded cid"), "missing auto-expand: {r1}");
 
         // Second identical search marks previously returned hits inline as "already shown"
-        let r2 = tk_ro.call("search", r#"{"query":"port 8942","top_k":3}"#).unwrap();
+        let r2 = tk_ro
+            .call("memory_search", r#"{"query":"port 8942","top_k":3}"#)
+            .unwrap();
         assert!(r2.contains("already shown"), "missing inline already-shown marker: {r2}");
 
         // next_turn clears seen_cids so hits appear fresh again
         assert_eq!(tk_ro.next_turn(), 2);
-        let r3 = tk_ro.call("search", r#"{"query":"port 8942","top_k":3}"#).unwrap();
+        let r3 = tk_ro
+            .call("memory_search", r#"{"query":"port 8942","top_k":3}"#)
+            .unwrap();
         assert!(!r3.contains("already shown"));
 
         // Out-of-range cid & malformed JSON produce self-correcting error strings (no panic / Err)
-        let bad_cid = tk_ro.call("expand", r#"{"cid":999}"#).unwrap();
+        let bad_cid = tk_ro.call("memory_expand", r#"{"cid":999}"#).unwrap();
         assert!(bad_cid.contains("out of valid range 1..4"));
-        let bad_json = tk_ro.call("search", "{not valid json").unwrap();
+        assert!(bad_cid.contains("memory_search()"));
+        let bad_json = tk_ro.call("memory_search", "{not valid json").unwrap();
         assert!(bad_json.contains("invalid JSON"));
 
         // 2. Full toolkit with notes enabled (5 tools)
@@ -637,30 +657,39 @@ mod tests {
             },
         );
         assert_eq!(tk_notes.schemas("openai").unwrap().as_array().unwrap().len(), 5);
+        assert!(tk_notes.handles_tool("memory_save_note"));
+        assert!(tk_notes.handles_tool("memory_get_note"));
+        assert!(tk_notes.handles_tool("memory_archive_note"));
         tk_notes.set_turn(7);
 
         let saved = tk_notes
             .call(
-                "save_note",
+                "memory_save_note",
                 r#"{"key":"deploy","title":"Deploy Port","body":"Final port is 8942","priority":"p0","constraints":["port=8942"]}"#,
             )
             .unwrap();
         assert!(saved.contains("Saved note `deploy`"));
         assert_eq!(store.get_note("deploy").unwrap().unwrap().updated_seq, 7);
 
-        let got = tk_notes.call("get_note", r#"{"key":"deploy"}"#).unwrap();
+        let got = tk_notes
+            .call("memory_get_note", r#"{"key":"deploy"}"#)
+            .unwrap();
         assert!(got.contains("Final port is 8942"));
 
-        let missing = tk_notes.call("get_note", r#"{"key":"nope"}"#).unwrap();
+        let missing = tk_notes
+            .call("memory_get_note", r#"{"key":"nope"}"#)
+            .unwrap();
         assert!(missing.contains("Active notes:") && missing.contains("deploy"));
 
         let prompt = tk_notes.system_prompt(true, true, None).unwrap();
         assert!(prompt.contains("1..4"));
+        assert!(prompt.contains("`memory_search(query)`"));
+        assert!(prompt.contains("`memory_save_note`"));
         assert!(prompt.contains("`deploy`"));
         assert!(prompt.contains("Session Outline"));
 
         let arch = tk_notes
-            .call("archive_note", r#"{"key":"deploy","status":"superseded"}"#)
+            .call("memory_archive_note", r#"{"key":"deploy","status":"superseded"}"#)
             .unwrap();
         assert!(arch.contains("superseded"));
         assert_eq!(store.get_note("deploy").unwrap().unwrap().status, "superseded");
@@ -668,5 +697,50 @@ mod tests {
         let st = tk_notes.stats();
         assert_eq!(st.note_calls, 4);
         assert_eq!(st.total_calls, 4);
+
+        // 3. Custom / empty tool_prefix and source_prefix isolation during auto_expand_top
+        let tk_unprefixed = CogCacheToolKit::new(
+            std::sync::Arc::clone(&store),
+            ToolKitConfig {
+                tool_prefix: "".into(),
+                search_mode: "bm25".into(),
+                ..Default::default()
+            },
+        );
+        assert_eq!(tk_unprefixed.tool_names(), vec!["search", "expand"]);
+        assert!(tk_unprefixed.handles_tool("search"));
+        let r_unp = tk_unprefixed
+            .call("search", r#"{"query":"port 8942","top_k":2}"#)
+            .unwrap();
+        assert!(r_unp.contains("search('port 8942'):"));
+
+        // Verify source_prefix prevents auto_expand_top from leaking neighboring chunks from other sources
+        store
+            .ingest(
+                "secret-other-source-token-991",
+                IngestOptions {
+                    source: "private/secret",
+                    embed: false,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        let tk_scoped = CogCacheToolKit::new(
+            std::sync::Arc::clone(&store),
+            ToolKitConfig {
+                auto_expand_top: 2,
+                search_mode: "bm25".into(),
+                source_prefix: Some("chat".into()),
+                ..Default::default()
+            },
+        );
+        let r_scoped = tk_scoped
+            .call("memory_search", r#"{"query":"verified latency","top_k":2}"#)
+            .unwrap();
+        assert!(r_scoped.contains("8942"), "r_scoped={r_scoped}");
+        assert!(
+            !r_scoped.contains("secret-other-source-token-991"),
+            "auto_expand_top leaked out-of-scope chunk: {r_scoped}"
+        );
     }
 }

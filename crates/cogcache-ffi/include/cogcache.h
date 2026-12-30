@@ -166,9 +166,10 @@ CogCacheHandle* cogcache_deserialize(
 );
 
 /**
- * Create a framework-agnostic LLM tool-calling adapter over an open CogCacheHandle.
- * - include_notes: If true, exposes save_note / get_note / archive_note in addition to search / expand.
- * - auto_expand_top: Automatically expand the top unseen hit in search() by ±N chunks (0 disables).
+ * Create a framework-agnostic LLM tool-calling adapter over an open CogCacheHandle
+ * using the default `"memory_"` tool prefix (`memory_search`, `memory_expand`, ...).
+ * - include_notes: If true, exposes memory_save_note / memory_get_note / memory_archive_note as well.
+ * - auto_expand_top: Automatically expand the top unseen hit in search by ±N chunks (0 disables).
  * - max_tool_chars: <= 0 defaults to 4000.
  */
 CogCacheToolKitHandle* cogcache_toolkit_new(
@@ -178,7 +179,21 @@ CogCacheToolKitHandle* cogcache_toolkit_new(
     int32_t max_tool_chars
 );
 
+/**
+ * Same as cogcache_toolkit_new() with an explicit tool_prefix (NULL uses default `"memory_"`, `""` disables prefix).
+ */
+CogCacheToolKitHandle* cogcache_toolkit_new_with_prefix(
+    const CogCacheHandle* cc,
+    bool include_notes,
+    int32_t auto_expand_top,
+    int32_t max_tool_chars,
+    const char* tool_prefix
+);
+
 void cogcache_toolkit_close(CogCacheToolKitHandle* tk);
+
+/** Return true if tool_name matches an enabled tool on this toolkit. */
+bool cogcache_toolkit_handles_tool(const CogCacheToolKitHandle* tk, const char* tool_name);
 
 /** Return JSON array of tool schemas for format ("openai", "anthropic", or "mcp"). Free with cogcache_free_string(). */
 char* cogcache_toolkit_schemas_json(const CogCacheToolKitHandle* tk, const char* format);
