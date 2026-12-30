@@ -1,6 +1,7 @@
 use cogcache_core::{
-    CogCacheConfig, CogCacheError, CogCacheManager, CogCacheStore, Embedder, IngestOptions,
-    NoteOptions, OnnxEmbedderConfig, OnnxEmbeddingGemma2, SearchOptions,
+    CogCacheConfig, CogCacheError, CogCacheManager, CogCacheStore, CogCacheToolKit, Embedder,
+    IngestOptions, NoteOptions, OnnxEmbedderConfig, OnnxEmbeddingGemma2, SearchOptions,
+    ToolKitConfig,
 };
 use pyo3::exceptions::{PyRuntimeError, PyTypeError, PyValueError};
 use pyo3::prelude::*;
@@ -453,6 +454,174 @@ impl PyCogCache {
         d.set_item("avg_ingest_ms", s.avg_ingest_ms)?;
         Ok(d)
     }
+
+    /// Create a framework-agnostic LLM tool-calling adapter over this store.
+    #[pyo3(signature = (
+        include_notes=false,
+        auto_expand_top=1,
+        max_tool_chars=4000,
+        max_top_k=8,
+        max_expand_radius=6,
+        search_mode="hybrid",
+        snippet_chars=320,
+        source_prefix=None,
+        recency_weight=None,
+        max_prompt_notes=16
+    ))]
+    #[allow(clippy::too_many_arguments)]
+    fn toolkit(
+        &self,
+        include_notes: bool,
+        auto_expand_top: usize,
+        max_tool_chars: usize,
+        max_top_k: usize,
+        max_expand_radius: usize,
+        search_mode: &str,
+        snippet_chars: usize,
+        source_prefix: Option<String>,
+        recency_weight: Option<f64>,
+        max_prompt_notes: usize,
+    ) -> PyToolKit {
+        let cfg = ToolKitConfig {
+            include_notes,
+            auto_expand_top,
+            max_tool_chars,
+            max_top_k,
+            max_expand_radius,
+            search_mode: search_mode.to_string(),
+            snippet_chars,
+            source_prefix,
+            recency_weight,
+            max_prompt_notes,
+        };
+        PyToolKit {
+            inner: CogCacheToolKit::new(Arc::clone(&self.store), cfg),
+        }
+    }
+}
+
+#[pyclass(name = "ToolKit")]
+pub struct PyToolKit {
+    inner: CogCacheToolKit,
+}
+
+#[pymethods]
+impl PyToolKit {
+    #[new]
+    #[pyo3(signature = (
+        store,
+        include_notes=false,
+        auto_expand_top=1,
+        max_tool_chars=4000,
+        max_top_k=8,
+        max_expand_radius=6,
+        search_mode="hybrid",
+        snippet_chars=320,
+        source_prefix=None,
+        recency_weight=None,
+        max_prompt_notes=16
+    ))]
+    #[allow(clippy::too_many_arguments)]
+    fn new(
+        store: &PyCogCache,
+        include_notes: bool,
+        auto_expand_top: usize,
+        max_tool_chars: usize,
+        max_top_k: usize,
+        max_expand_radius: usize,
+        search_mode: &str,
+        snippet_chars: usize,
+        source_prefix: Option<String>,
+        recency_weight: Option<f64>,
+        max_prompt_notes: usize,
+    ) -> Self {
+        store.toolkit(
+            include_notes,
+            auto_expand_top,
+            max_tool_chars,
+            max_top_k,
+            max_expand_radius,
+            search_mode,
+            snippet_chars,
+            source_prefix,
+            recency_weight,
+            max_prompt_notes,
+        )
+    }
+
+    /// Return native Python tool schemas (`list[dict]`) for `"openai"`, `"anthropic"`, or `"mcp"`.
+    #[pyo3(signature = (format="openai"))]
+    fn schemas<'py>(&self, py: Python<'py>, format: &str) -> PyResult<Bound<'py, PyAny>> {
+        let js = self.inner.schemas_json(format).map_err(to_py_err)?;
+        let json_mod = py.import("json")?;
+        json_mod.call_method1("loads", (js,))
+    }
+
+    /// Return tool schemas as a serialized JSON string.
+    #[pyo3(signature = (format="openai"))]
+    fn schemas_json(&self, format: &str) -> PyResult<String> {
+        self.inner.schemas_json(format).map_err(to_py_err)
+    }
+
+    /// Render compact system-prompt instructions, active working notes, and optional outline.
+    #[pyo3(signature = (include_notes=true, include_outline=true, outline_key="outline"))]
+    fn system_prompt(
+        &self,
+        include_notes: bool,
+        include_outline: bool,
+        outline_key: Option<&str>,
+    ) -> PyResult<String> {
+        self.inner
+            .system_prompt(include_notes, include_outline, outline_key)
+            .map_err(to_py_err)
+    }
+
+    /// Dispatch a tool call; `arguments` may be a JSON string, a Python `dict`, or `None`.
+    #[pyo3(signature = (name, arguments=None))]
+    fn call(
+        &self,
+        py: Python<'_>,
+        name: &str,
+        arguments: Option<&Bound<'_, PyAny>>,
+    ) -> PyResult<String> {
+        let args_json: String = match arguments {
+            None => "{}".to_string(),
+            Some(obj) if obj.is_none() => "{}".to_string(),
+            Some(obj) => {
+                if let Ok(s) = obj.extract::<String>() {
+                    s
+                } else {
+                    let json_mod = py.import("json")?;
+                    json_mod.call_method1("dumps", (obj,))?.extract::<String>()?
+                }
+            }
+        };
+        self.inner.call(name, &args_json).map_err(to_py_err)
+    }
+
+    fn next_turn(&self) -> i64 {
+        self.inner.next_turn()
+    }
+
+    fn reset_seen(&self) {
+        self.inner.reset_seen();
+    }
+
+    fn set_turn(&self, turn_seq: i64) {
+        self.inner.set_turn(turn_seq);
+    }
+
+    fn stats<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        let s = self.inner.stats();
+        let d = PyDict::new(py);
+        d.set_item("turn_seq", s.turn_seq)?;
+        d.set_item("seen_cids", s.seen_cids)?;
+        d.set_item("total_calls", s.total_calls)?;
+        d.set_item("search_calls", s.search_calls)?;
+        d.set_item("expand_calls", s.expand_calls)?;
+        d.set_item("note_calls", s.note_calls)?;
+        Ok(d)
+    }
 }
 
 #[pyclass(name = "CogCacheManager")]
@@ -521,5 +690,6 @@ fn cogcache(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PyOnnxEmbedder>()?;
     m.add_class::<PyCogCache>()?;
     m.add_class::<PyCogCacheManager>()?;
+    m.add_class::<PyToolKit>()?;
     Ok(())
 }

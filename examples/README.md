@@ -4,7 +4,7 @@ Runnable end-to-end examples showing how to wire the native Rust **`cogcache`** 
 
 | File | Stack | What it shows |
 | :--- | :--- | :--- |
-| [vllm_agent.py](vllm_agent.py) | Python (stdlib `urllib` + Rust `cogcache`, zero PyTorch) | Full multi-turn OpenAI tool-calling loop (`search` + `expand` + pinned outline note) over an ephemeral `:memory:` store against any OpenAI-compatible server (`vLLM`, `llama-server`, etc.) |
+| [vllm_agent.py](vllm_agent.py) | Python (stdlib `urllib` + Rust `cogcache`, zero PyTorch) | Full multi-turn OpenAI tool-calling loop powered by `store.toolkit()` (`schemas("openai")`, `system_prompt()`, `call(...)`) over an ephemeral `:memory:` store against any OpenAI-compatible server (`vLLM`, `llama-server`, etc.) |
 | [benchmark_4m.py](benchmark_4m.py) | Python (stdlib `urllib` + Rust `cogcache`, zero PyTorch) | Progressive **`32K → 115K → 512K → 1M → 4M`** live scaling benchmark comparing native Full KV (up to `128K` ceiling) against Rust `CogCache` on 6 superseded, 2-hop, mid-stream, and zero-overlap semantic tasks (plus `--no-llm` CPU-only mode) |
 | [c_smoke.c](c_smoke.c) | Pure C11 (`cogcache.h` + `libcogcache_ffi`, zero Python) | In-memory working notes + paged ingest, shared CPU ONNX hybrid search, span expansion, and portable byte-snapshot serialization |
 

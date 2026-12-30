@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Minimal zero-PyTorch example wiring the Rust `cogcache` module to any OpenAI-compatible
+"""Minimal zero-PyTorch example wiring the Rust `cogcache` ToolKit to any OpenAI-compatible
 tool-calling LLM server (e.g. `vLLM` serving `google/gemma-4-E4B-it` or `Qwen/Qwen3.5-4B`).
 
 Requirements:
@@ -21,53 +21,6 @@ import urllib.request
 from typing import Any
 
 import cogcache
-
-
-COGCACHE_TOOLS: list[dict[str, Any]] = [
-    {
-        "type": "function",
-        "function": {
-            "name": "search",
-            "description": (
-                "Search paged virtual memory using hybrid BM25 keyword + semantic vector search. "
-                "Returns matching chunk IDs ([cid=...]) and excerpts."
-            ),
-            "parameters": {
-                "type": "object",
-                "properties": {
-                    "query": {
-                        "type": "string",
-                        "description": "Focused query with entities, dates, technical terms, or concepts.",
-                    },
-                    "top_k": {
-                        "type": "integer",
-                        "description": "Number of hits to return (1-8, default 5).",
-                    },
-                },
-                "required": ["query"],
-            },
-        },
-    },
-    {
-        "type": "function",
-        "function": {
-            "name": "expand",
-            "description": (
-                "Read contiguous chunks immediately before and after a specific chunk ID (cid) "
-                "from paged memory to inspect surrounding turns, dates, or lines."
-            ),
-            "parameters": {
-                "type": "object",
-                "properties": {
-                    "cid": {"type": "integer", "description": "Integer chunk ID (cid) to inspect."},
-                    "before": {"type": "integer", "description": "Preceding chunks (0-6, default 2)."},
-                    "after": {"type": "integer", "description": "Following chunks (0-6, default 2)."},
-                },
-                "required": ["cid"],
-            },
-        },
-    },
-]
 
 
 def chat_completion(
@@ -108,19 +61,25 @@ def ask_with_cogcache(
     base_url: str,
     model: str,
     outline: str = "",
+    include_notes: bool = False,
     enable_thinking: bool = True,
     max_tool_steps: int = 4,
     max_tokens: int = 1024,
     answer_instruction: str = "Give a concise, accurate answer.",
 ) -> dict[str, Any]:
-    """Run a multi-turn OpenAI tool-calling loop backed by an ephemeral Rust CogCache store."""
+    """Run a multi-turn OpenAI tool-calling loop backed by `store.toolkit()`."""
     t0 = time.perf_counter()
-    max_cid = max(1, int(store.stats()["next_cid"]) - 1)
+    tk = store.toolkit(
+        include_notes=include_notes,
+        auto_expand_top=1,
+        max_tool_chars=4500,
+        snippet_chars=360,
+    )
+    tool_schemas = tk.schemas("openai")
+
     sys_prompt = (
-        "You are a precise assistant with CogCache virtual memory over a long history.\n"
-        "Use `search(query)` to locate relevant chunks and `expand(cid, before, after)` "
-        "to inspect surrounding context when needed.\n"
-        f"Valid chunk IDs (cid) are integers in 1..{max_cid}. Make at most {max_tool_steps} tool calls.\n"
+        f"{tk.system_prompt(include_notes=include_notes, include_outline=not bool(outline))}\n"
+        f"Make at most {max_tool_steps} tool calls.\n"
         f"Final answer format: {answer_instruction}"
     )
 
@@ -134,11 +93,8 @@ def ask_with_cogcache(
         {"role": "user", "content": "\n\n".join(user_parts)},
     ]
 
-    seen_cids: set[int] = set()
     actions: list[str] = []
     peak_tokens = 0
-    searches = 0
-    reads = 0
 
     for step in range(max_tool_steps + 1):
         allow_tools = step < max_tool_steps
@@ -146,13 +102,16 @@ def ask_with_cogcache(
             base_url=base_url,
             model=model,
             messages=messages,
-            tools=COGCACHE_TOOLS if allow_tools else None,
+            tools=tool_schemas if allow_tools else None,
             enable_thinking=enable_thinking,
             max_tokens=max_tokens,
         )
         msg = data["choices"][0]["message"]
         usage = data.get("usage", {})
-        peak_tokens = max(peak_tokens, int(usage.get("prompt_tokens", 0)) + int(usage.get("completion_tokens", 0)))
+        peak_tokens = max(
+            peak_tokens,
+            int(usage.get("prompt_tokens", 0)) + int(usage.get("completion_tokens", 0)),
+        )
         tcalls = msg.get("tool_calls") or []
 
         if tcalls and allow_tools:
@@ -161,49 +120,9 @@ def ask_with_cogcache(
                 fn = tc.get("function") or {}
                 fname = str(fn.get("name") or "")
                 raw_args = fn.get("arguments") or "{}"
-                args = json.loads(raw_args) if isinstance(raw_args, str) else dict(raw_args)
 
-                if fname == "search":
-                    q_str = str(args.get("query") or "").strip()
-                    top_k = max(1, min(int(args.get("top_k") or 5), 8))
-                    hits = store.search(q_str, top_k=top_k + 2, mode="hybrid", snippet_chars=360)
-                    lines, top_new = [], None
-                    for h in hits:
-                        cid = int(h["cid"])
-                        if cid in seen_cids:
-                            lines.append(f"- [cid={cid} | already shown] {h['snippet'][:140]}")
-                        else:
-                            lines.append(f"- [cid={cid} | {h['source']}] {h['snippet']}")
-                            seen_cids.add(cid)
-                            if top_new is None:
-                                top_new = cid
-                        if len(lines) >= top_k:
-                            break
-                    expand_txt = ""
-                    if top_new is not None:
-                        nb = store.expand(top_new, before=1, after=1, max_chars=2400)
-                        for ch in nb["chunks"]:
-                            seen_cids.add(int(ch["cid"]))
-                        expand_txt = f"\n\n[Expanded cid {nb['cid_lo']}..{nb['cid_hi']}]\n{nb['text']}"
-                    tool_out = f"search('{q_str}'):\n" + ("\n".join(lines) if lines else "(no matches)") + expand_txt
-                    searches += 1
-                    actions.append(f"search({q_str!r})")
-                elif fname == "expand":
-                    cid = int(args.get("cid", -1))
-                    bef = max(0, min(int(args.get("before", 2)), 6))
-                    aft = max(0, min(int(args.get("after", 2)), 6))
-                    if cid < 1 or cid > max_cid:
-                        tool_out = f"Error: cid={cid} out of valid range 1..{max_cid}."
-                    else:
-                        nb = store.expand(cid, before=bef, after=aft, max_chars=4500)
-                        for ch in nb["chunks"]:
-                            seen_cids.add(int(ch["cid"]))
-                        tool_out = f"[Chunks cid {nb['cid_lo']}..{nb['cid_hi']}]\n{nb['text']}"
-                    reads += 1
-                    actions.append(f"expand({cid}, {bef}, {aft})")
-                else:
-                    tool_out = f"Unknown tool: {fname}"
-
+                tool_out = tk.call(fname, raw_args)
+                actions.append(f"{fname}({raw_args[:60]})")
                 messages.append(
                     {
                         "role": "tool",
@@ -214,7 +133,12 @@ def ask_with_cogcache(
                 )
 
             if step + 1 == max_tool_steps:
-                messages.append({"role": "user", "content": f"Tool budget reached. Now give your final answer. {answer_instruction}"})
+                messages.append(
+                    {
+                        "role": "user",
+                        "content": f"Tool budget reached. Now give your final answer. {answer_instruction}",
+                    }
+                )
             continue
 
         content = (msg.get("content") or "").strip()
@@ -223,17 +147,27 @@ def ask_with_cogcache(
             if reasoning:
                 content = reasoning.splitlines()[-1].strip()
         actions.append(f"FINAL:{content[:48]}")
+        tk_st = tk.stats()
         return {
             "answer": content,
             "steps": step,
-            "searches": searches,
-            "reads": reads,
+            "searches": tk_st["search_calls"],
+            "reads": tk_st["expand_calls"],
             "peak_tokens": peak_tokens,
             "wall_s": round(time.perf_counter() - t0, 2),
             "actions": actions,
         }
 
-    return {"answer": "", "steps": max_tool_steps, "searches": searches, "reads": reads, "peak_tokens": peak_tokens, "wall_s": round(time.perf_counter() - t0, 2), "actions": actions}
+    tk_st = tk.stats()
+    return {
+        "answer": "",
+        "steps": max_tool_steps,
+        "searches": tk_st["search_calls"],
+        "reads": tk_st["expand_calls"],
+        "peak_tokens": peak_tokens,
+        "wall_s": round(time.perf_counter() - t0, 2),
+        "actions": actions,
+    }
 
 
 def main() -> None:

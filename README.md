@@ -11,6 +11,7 @@
   - **Compact paged archive** (`zlib` + contentless-delete FTS5 + `sqlite-vec int8[768]` cosine KNN, `~25 MB` for 4M tokens) with automatic content-hash deduplication.
   - **Automatic amortized FIFO eviction** (`1.10× → 0.95×` high/low-watermark + `FTS5('optimize')` + `VACUUM` + optional background thread).
   - **Unified `search()` + `expand()`:** Single-chunk hits (`window=0`) for active tool-calling models, or expanded/merged spans (`window>0`, `max_chars`, `best_last`, `multihop`) for passive pre-retrieval.
+  - **Built-in LLM `ToolKit` (`cc.toolkit(...)`):** Framework-agnostic tool schemas (`"openai"`, `"anthropic"`, `"mcp"`), compact `system_prompt()`, and guarded `call(name, args)` dispatch (inline `[cid=X/N | already shown]` dedup, auto-expand top unseen hit, `cid` bounds self-correction, L1 char clamping).
   - **Multi-session `CogCacheManager`:** Isolated per-session `:memory:` stores sharing a single thread-safe ONNX embedder.
 
 ---
@@ -59,6 +60,12 @@ context_spans = cc.search("telemetry port", top_k=6, window=1, max_chars=4000, b
 # Compact Markdown block of active working notes + portable checkpoint blob
 notes_md = cc.render_notes()
 snap = cc.snapshot()
+
+# Ready-to-wire LLM tool calling (OpenAI / vLLM / llama-server / Anthropic / MCP)
+tk = cc.toolkit(include_notes=True)
+tools = tk.schemas("openai")                 # or "anthropic" / "mcp"
+sys_block = tk.system_prompt()               # tool guide + valid cid range + active notes + outline
+tool_out = tk.call("search", {"query": "telemetry port"})
 ```
 
 ### Rust
@@ -117,6 +124,7 @@ cogcache_embedder_close(emb);
 | | `set_note_status(key, status) -> bool` / `delete_note(key) -> bool` | Lifecycle status (`"active"`, `"pinned"`, `"archived"`, `"superseded"`) or deletion |
 | | `render_notes(active_only=True, max_items=16) -> str` | Compact Markdown summary for prompt injection (`max_items=None` for unlimited) |
 | | `build_outline_note(key="outline", title="Memory Outline", max_entries=32) -> str` | Zero-LLM-cost structural skeleton saved as a pinned note |
+| **LLM ToolKit** | `cc.toolkit(include_notes=False, auto_expand_top=1, max_tool_chars=4000, ...)` | Returns a `ToolKit` with `schemas("openai"\|"anthropic"\|"mcp")`, `system_prompt()`, `call(name, args)`, `next_turn()`, `reset_seen()`, `stats()` |
 | **Maintenance** | `snapshot() -> bytes`, `stats() -> dict`, `evict_if_needed(batch_rows=4000)`, `checkpoint_wal()`, `set_max_mb(max_mb)`, `used_bytes()`, `disk_bytes()` | Serialization, telemetry, manual eviction/WAL control |
 
 ---

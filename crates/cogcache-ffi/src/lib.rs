@@ -1,6 +1,6 @@
 use cogcache_core::{
-    CogCacheConfig, CogCacheStore, Embedder, IngestOptions, NoteOptions, OnnxEmbedderConfig,
-    OnnxEmbeddingGemma2, SearchOptions,
+    CogCacheConfig, CogCacheStore, CogCacheToolKit, Embedder, IngestOptions, NoteOptions,
+    OnnxEmbedderConfig, OnnxEmbeddingGemma2, SearchOptions, ToolKitConfig,
 };
 use std::cell::RefCell;
 use std::ffi::{CStr, CString};
@@ -49,7 +49,11 @@ pub struct CogCacheEmbedderHandle {
 }
 
 pub struct CogCacheHandle {
-    store: CogCacheStore,
+    store: Arc<CogCacheStore>,
+}
+
+pub struct CogCacheToolKitHandle {
+    toolkit: CogCacheToolKit,
 }
 
 #[no_mangle]
@@ -139,7 +143,9 @@ pub extern "C" fn cogcache_open(
     };
     let path_opt = cstr_opt(db_path).map(PathBuf::from);
     match CogCacheStore::open(path_opt.as_deref(), cfg, emb) {
-        Ok(store) => Box::into_raw(Box::new(CogCacheHandle { store })),
+        Ok(store) => Box::into_raw(Box::new(CogCacheHandle {
+            store: Arc::new(store),
+        })),
         Err(e) => {
             set_last_error(e);
             ptr::null_mut()
@@ -587,11 +593,130 @@ pub extern "C" fn cogcache_deserialize(
         Some(unsafe { Arc::clone(&(*embedder).embedder) })
     };
     match CogCacheStore::from_snapshot(slice, cfg, emb) {
-        Ok(store) => Box::into_raw(Box::new(CogCacheHandle { store })),
+        Ok(store) => Box::into_raw(Box::new(CogCacheHandle {
+            store: Arc::new(store),
+        })),
         Err(e) => {
             set_last_error(e);
             ptr::null_mut()
         }
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn cogcache_toolkit_new(
+    cc: *const CogCacheHandle,
+    include_notes: bool,
+    auto_expand_top: i32,
+    max_tool_chars: i32,
+) -> *mut CogCacheToolKitHandle {
+    clear_last_error();
+    if cc.is_null() {
+        set_last_error("null CogCacheHandle");
+        return ptr::null_mut();
+    }
+    let store = unsafe { Arc::clone(&(*cc).store) };
+    let mut cfg = ToolKitConfig::default();
+    cfg.include_notes = include_notes;
+    cfg.auto_expand_top = auto_expand_top.max(0) as usize;
+    if max_tool_chars > 0 {
+        cfg.max_tool_chars = max_tool_chars as usize;
+    }
+    Box::into_raw(Box::new(CogCacheToolKitHandle {
+        toolkit: CogCacheToolKit::new(store, cfg),
+    }))
+}
+
+#[no_mangle]
+pub extern "C" fn cogcache_toolkit_close(tk: *mut CogCacheToolKitHandle) {
+    if !tk.is_null() {
+        unsafe {
+            drop(Box::from_raw(tk));
+        }
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn cogcache_toolkit_schemas_json(
+    tk: *const CogCacheToolKitHandle,
+    format: *const c_char,
+) -> *mut c_char {
+    clear_last_error();
+    if tk.is_null() {
+        set_last_error("null CogCacheToolKitHandle");
+        return ptr::null_mut();
+    }
+    let toolkit = unsafe { &(*tk).toolkit };
+    let fmt = cstr_opt(format).unwrap_or("openai");
+    match toolkit.schemas_json(fmt) {
+        Ok(js) => into_c_string(js),
+        Err(e) => {
+            set_last_error(e);
+            ptr::null_mut()
+        }
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn cogcache_toolkit_system_prompt(
+    tk: *const CogCacheToolKitHandle,
+    include_notes: bool,
+    include_outline: bool,
+    outline_key: *const c_char,
+) -> *mut c_char {
+    clear_last_error();
+    if tk.is_null() {
+        set_last_error("null CogCacheToolKitHandle");
+        return ptr::null_mut();
+    }
+    let toolkit = unsafe { &(*tk).toolkit };
+    let okey = cstr_opt(outline_key).filter(|s| !s.is_empty());
+    match toolkit.system_prompt(include_notes, include_outline, okey) {
+        Ok(s) => into_c_string(s),
+        Err(e) => {
+            set_last_error(e);
+            ptr::null_mut()
+        }
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn cogcache_toolkit_call(
+    tk: *mut CogCacheToolKitHandle,
+    tool_name: *const c_char,
+    args_json: *const c_char,
+) -> *mut c_char {
+    clear_last_error();
+    if tk.is_null() {
+        set_last_error("null CogCacheToolKitHandle");
+        return ptr::null_mut();
+    }
+    let toolkit = unsafe { &(*tk).toolkit };
+    let name = cstr_opt(tool_name).unwrap_or("");
+    let args = cstr_opt(args_json).unwrap_or("{}");
+    match toolkit.call(name, args) {
+        Ok(out) => into_c_string(out),
+        Err(e) => {
+            set_last_error(e);
+            ptr::null_mut()
+        }
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn cogcache_toolkit_next_turn(tk: *mut CogCacheToolKitHandle) -> i64 {
+    clear_last_error();
+    if tk.is_null() {
+        set_last_error("null CogCacheToolKitHandle");
+        return -1;
+    }
+    unsafe { (*tk).toolkit.next_turn() }
+}
+
+#[no_mangle]
+pub extern "C" fn cogcache_toolkit_reset_seen(tk: *mut CogCacheToolKitHandle) {
+    if !tk.is_null() {
+        unsafe { (*tk).toolkit.reset_seen() };
     }
 }
 

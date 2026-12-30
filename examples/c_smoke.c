@@ -39,6 +39,16 @@ int main(void) {
     assert(expanded != NULL && strstr(expanded, "Shibuya") != NULL);
     cogcache_free_string(expanded);
 
+    CogCacheToolKitHandle* tk = cogcache_toolkit_new(cc, true, 1, 4000);
+    assert(tk != NULL);
+    char* schemas = cogcache_toolkit_schemas_json(tk, "openai");
+    assert(schemas != NULL && strstr(schemas, "\"search\"") != NULL && strstr(schemas, "\"save_note\"") != NULL);
+    cogcache_free_string(schemas);
+    char* tk_out = cogcache_toolkit_call(tk, "search", "{\"query\":\"Japanese train commute\",\"top_k\":2}");
+    assert(tk_out != NULL && strstr(tk_out, "Shibuya") != NULL);
+    cogcache_free_string(tk_out);
+    cogcache_toolkit_close(tk);
+
     uint8_t* snap = NULL;
     size_t slen = 0;
     assert(cogcache_serialize(cc, &snap, &slen) == 0 && slen > 0);

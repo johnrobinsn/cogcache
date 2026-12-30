@@ -3,6 +3,7 @@ pub mod error;
 pub mod manager;
 pub mod store;
 pub mod text;
+pub mod toolkit;
 
 pub use embedder::Embedder;
 #[cfg(feature = "onnx")]
@@ -16,6 +17,7 @@ pub use store::{
     SearchHit, SearchOptions, StoreStats,
 };
 pub use text::{fine_chunk_text, quantize_int8};
+pub use toolkit::{CogCacheToolKit, ToolKitConfig, ToolKitStats};
 
 #[cfg(test)]
 mod tests {
@@ -551,5 +553,120 @@ mod tests {
             )
             .unwrap();
         assert!(!still_there.is_empty(), "promoted pinned chunk was evicted!");
+    }
+
+    #[test]
+    fn test_toolkit_schemas_guardrails_dedup_and_notes() {
+        let store = std::sync::Arc::new(
+            CogCacheStore::open_in_memory(CogCacheConfig::default(), None).unwrap(),
+        );
+        let chunks = vec![
+            ("turn 1: port initially set to 6401".to_string(), 0),
+            ("turn 2: routine health check ok".to_string(), 10),
+            ("turn 3: port changed to 8942 final release".to_string(), 20),
+            ("turn 4: verified latency on port 8942".to_string(), 30),
+        ];
+        store
+            .ingest_chunks(
+                &chunks,
+                IngestOptions {
+                    source: "chat",
+                    embed: false,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        store
+            .build_outline_note("outline", "Session Outline", 10)
+            .unwrap();
+
+        // 1. Read-only toolkit (2 tools)
+        let tk_ro = CogCacheToolKit::new(
+            std::sync::Arc::clone(&store),
+            ToolKitConfig {
+                include_notes: false,
+                auto_expand_top: 1,
+                search_mode: "bm25".into(),
+                ..Default::default()
+            },
+        );
+        let openai = tk_ro.schemas("openai").unwrap();
+        assert_eq!(openai.as_array().unwrap().len(), 2);
+        assert_eq!(openai[0]["type"], "function");
+        assert_eq!(openai[0]["function"]["name"], "search");
+
+        let anthropic = tk_ro.schemas("anthropic").unwrap();
+        assert_eq!(anthropic[0]["name"], "search");
+        assert!(anthropic[0].get("input_schema").is_some());
+
+        let mcp = tk_ro.schemas("mcp").unwrap();
+        assert!(mcp[1].get("inputSchema").is_some());
+
+        // Calling a disabled note tool returns a self-correcting error string
+        let denied = tk_ro.call("save_note", r#"{"key":"k","title":"t","body":"b"}"#).unwrap();
+        assert!(denied.contains("unknown tool"));
+
+        // First search returns fresh hits + auto-expands top unseen hit
+        let r1 = tk_ro.call("search", r#"{"query":"port 8942","top_k":3}"#).unwrap();
+        assert!(r1.contains("8942"), "r1={r1}");
+        assert!(r1.contains("/4 | chat]"), "missing chronological cid/total framing: {r1}");
+        assert!(r1.contains("[Expanded cid"), "missing auto-expand: {r1}");
+
+        // Second identical search marks previously returned hits inline as "already shown"
+        let r2 = tk_ro.call("search", r#"{"query":"port 8942","top_k":3}"#).unwrap();
+        assert!(r2.contains("already shown"), "missing inline already-shown marker: {r2}");
+
+        // next_turn clears seen_cids so hits appear fresh again
+        assert_eq!(tk_ro.next_turn(), 2);
+        let r3 = tk_ro.call("search", r#"{"query":"port 8942","top_k":3}"#).unwrap();
+        assert!(!r3.contains("already shown"));
+
+        // Out-of-range cid & malformed JSON produce self-correcting error strings (no panic / Err)
+        let bad_cid = tk_ro.call("expand", r#"{"cid":999}"#).unwrap();
+        assert!(bad_cid.contains("out of valid range 1..4"));
+        let bad_json = tk_ro.call("search", "{not valid json").unwrap();
+        assert!(bad_json.contains("invalid JSON"));
+
+        // 2. Full toolkit with notes enabled (5 tools)
+        let tk_notes = CogCacheToolKit::new(
+            std::sync::Arc::clone(&store),
+            ToolKitConfig {
+                include_notes: true,
+                search_mode: "bm25".into(),
+                ..Default::default()
+            },
+        );
+        assert_eq!(tk_notes.schemas("openai").unwrap().as_array().unwrap().len(), 5);
+        tk_notes.set_turn(7);
+
+        let saved = tk_notes
+            .call(
+                "save_note",
+                r#"{"key":"deploy","title":"Deploy Port","body":"Final port is 8942","priority":"p0","constraints":["port=8942"]}"#,
+            )
+            .unwrap();
+        assert!(saved.contains("Saved note `deploy`"));
+        assert_eq!(store.get_note("deploy").unwrap().unwrap().updated_seq, 7);
+
+        let got = tk_notes.call("get_note", r#"{"key":"deploy"}"#).unwrap();
+        assert!(got.contains("Final port is 8942"));
+
+        let missing = tk_notes.call("get_note", r#"{"key":"nope"}"#).unwrap();
+        assert!(missing.contains("Active notes:") && missing.contains("deploy"));
+
+        let prompt = tk_notes.system_prompt(true, true, None).unwrap();
+        assert!(prompt.contains("1..4"));
+        assert!(prompt.contains("`deploy`"));
+        assert!(prompt.contains("Session Outline"));
+
+        let arch = tk_notes
+            .call("archive_note", r#"{"key":"deploy","status":"superseded"}"#)
+            .unwrap();
+        assert!(arch.contains("superseded"));
+        assert_eq!(store.get_note("deploy").unwrap().unwrap().status, "superseded");
+
+        let st = tk_notes.stats();
+        assert_eq!(st.note_calls, 4);
+        assert_eq!(st.total_calls, 4);
     }
 }
