@@ -11,6 +11,7 @@ extern "C" {
 
 typedef struct CogCacheHandle CogCacheHandle;
 typedef struct CogCacheEmbedderHandle CogCacheEmbedderHandle;
+typedef struct CogCacheToolKitHandle CogCacheToolKitHandle;
 
 /**
  * Return a handle to the process-wide shared CPU ONNX EmbeddingGemma-2 embedder
@@ -163,6 +164,45 @@ CogCacheHandle* cogcache_deserialize(
     double recency_weight,
     const CogCacheEmbedderHandle* embedder
 );
+
+/**
+ * Create a framework-agnostic LLM tool-calling adapter over an open CogCacheHandle.
+ * - include_notes: If true, exposes save_note / get_note / archive_note in addition to search / expand.
+ * - auto_expand_top: Automatically expand the top unseen hit in search() by ±N chunks (0 disables).
+ * - max_tool_chars: <= 0 defaults to 4000.
+ */
+CogCacheToolKitHandle* cogcache_toolkit_new(
+    const CogCacheHandle* cc,
+    bool include_notes,
+    int32_t auto_expand_top,
+    int32_t max_tool_chars
+);
+
+void cogcache_toolkit_close(CogCacheToolKitHandle* tk);
+
+/** Return JSON array of tool schemas for format ("openai", "anthropic", or "mcp"). Free with cogcache_free_string(). */
+char* cogcache_toolkit_schemas_json(const CogCacheToolKitHandle* tk, const char* format);
+
+/** Render compact system prompt instructions, active notes, and optional outline. Free with cogcache_free_string(). */
+char* cogcache_toolkit_system_prompt(
+    const CogCacheToolKitHandle* tk,
+    bool include_notes,
+    bool include_outline,
+    const char* outline_key
+);
+
+/** Execute a guarded LLM tool call given tool name and JSON arguments string. Free with cogcache_free_string(). */
+char* cogcache_toolkit_call(
+    CogCacheToolKitHandle* tk,
+    const char* tool_name,
+    const char* args_json
+);
+
+/** Clear per-turn seen_cids and advance turn_seq by 1. Returns new turn_seq (or -1 on null handle). */
+int64_t cogcache_toolkit_next_turn(CogCacheToolKitHandle* tk);
+
+/** Clear seen_cids without changing turn_seq. */
+void cogcache_toolkit_reset_seen(CogCacheToolKitHandle* tk);
 
 /** Last thread-local error message (caller must NOT free). */
 const char* cogcache_last_error(void);
