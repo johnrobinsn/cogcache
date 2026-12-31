@@ -1,43 +1,75 @@
-# CogCache (Rust Core + C ABI + Python Wheel)
+# CogCache
 
-**Ephemeral, OS-style virtual memory for LLMs** — built in Rust with statically bundled **SQLite + FTS5 + `sqlite-vec` + `zlib` + CPU ONNX `EmbeddingGemma-2`**.
+**Flexible, OS-style virtual memory for LLMs** — built in Rust with statically bundled **SQLite + FTS5 + `sqlite-vec` + `zlib` + CPU Q4 ONNX `EmbeddingGemma-2`**.
 
-- **Zero Python runtime required:** Ships as `libcogcache_ffi.so`/`.dylib`/`.a` + `cogcache.h` for C/C++, `llama.cpp`, Swift, Kotlin/JNI, Go, or Node.
-- **Zero-PyTorch Python bindings:** `PyO3` / `maturin` wheel (`import cogcache`) with **0 MB GPU VRAM** and no PyTorch/`transformers`/`numpy` dependency.
-- **Zero-config CPU ONNX embeddings (`embedder="auto"`):** Automatically downloads and shares a single process-wide Apache-2.0 Q4 `EmbeddingGemma-2` bundle (~198 MB) from HuggingFace (`johnrobinsn/cogcache-embeddinggemma-2-onnx`, configurable) on first use. Pass `embedder=None` for zero-download BM25-only mode.
-- **Built-in virtual-memory primitives:**
-  - Ephemeral **`:memory:`** default (matching LLM context semantics) + `snapshot()` / `from_snapshot()` portable serialization.
-  - **Working notes** (`set_note`, `get_note`, `search_notes`, `render_notes`, `build_outline_note`) — mutable, keyed state exempt from FIFO eviction.
-  - **Compact paged archive** (`zlib` + contentless-delete FTS5 + `sqlite-vec int8[768]` cosine KNN, `~25 MB` for 4M tokens) with automatic content-hash deduplication.
-  - **Automatic amortized FIFO eviction** (`1.10× → 0.95×` high/low-watermark + `FTS5('optimize')` + `VACUUM` + optional background thread).
-  - **Unified `search()` + `expand()`:** Single-chunk hits (`window=0`) for active tool-calling models, or expanded/merged spans (`window>0`, `max_chars`, `best_last`, `multihop`) for passive pre-retrieval.
-  - **Built-in LLM `ToolKit` (`cc.toolkit(...)`):** Framework-agnostic tool schemas (`"openai"`, `"anthropic"`, `"mcp"`), compact `system_prompt()`, and guarded `call(name, args)` dispatch (inline `[cid=X/N | already shown]` dedup, auto-expand top unseen hit, `cid` bounds self-correction, L1 char clamping).
-  - **Multi-session `CogCacheManager`:** Isolated per-session `:memory:` stores sharing a single thread-safe ONNX embedder.
+Ships as a **Rust library**, a **pure C11 ABI** (`libcogcache_ffi` + `cogcache.h`, zero Python runtime), and a **zero-PyTorch Python wheel** (`import cogcache`) with **`0 MB` GPU VRAM** overhead.
 
 ---
 
-## Crates
+## Why CogCache?
 
-| Crate | Artifact | Purpose |
-| :--- | :--- | :--- |
-| `crates/cogcache-core` | Rust library (`cogcache_core`) | Core virtual-memory engine, `OnnxEmbeddingGemma2`, `CogCacheManager` |
-| `crates/cogcache-ffi` | `libcogcache_ffi.so` / `libcogcache_ffi.a` + `include/cogcache.h` | Pure C11 ABI for non-Python consumers |
-| `crates/cogcache-py` | `cogcache` Python wheel (`abi3-py39`) | Zero-PyTorch Python bindings via `PyO3` + `maturin` |
+Every few months a new LLM advertises a larger context window — 128K, 256K, 1M+ tokens. In practice, **a giant context window is not a memory system**; it is an expensive, linearly growing, increasingly blurry RAM buffer:
+
+1. **KV-cache VRAM explodes linearly:** On a heavily KV-shared model like `google/gemma-4-E4B-it` (`16 KiB/tok` BF16), `4M` tokens would require `~67 GB` of KV cache; on a standard full-attention 3B–8B model (`176 KiB/tok`), `4M` tokens exceeds `700 GB` per session.
+2. **Reasoning degrades well before VRAM runs out:** Stuffing 64K–256K tokens directly into attention dilutes focus and triggers thinking loops — even strong native `128K` models drop `10–24` points on superseded facts and multi-file repositories.
+3. **Hard context ceilings are brittle:** Once a conversation or codebase crosses a model's `max_model_len`, native Full KV fails completely.
+
+### The Cognitive Core Thesis
+
+Instead of cramming every past turn, tool output, and repository file into bloated weights or an oversized KV cache, keep the LLM focused on what it does best — **fast reasoning and disciplined tool use** (a lean *cognitive core*) — and pair it with a dedicated, flexible **external memory system**.
+
+`CogCache` treats the LLM's context window like **L1 cache** and manages everything else as compressed, searchable virtual memory in host RAM or on disk:
+
+- **Why text-level virtual memory beats KV compression:** Paging exact text spans back into a bounded prompt lets *every layer* of the transformer re-attend natively with zero model surgery, while compressed text is **`1,000×–7,000×` smaller** than BF16 KV tensors (`~9–25 MB` of host RAM holds `4M` searchable tokens).
+- **Why embedded Rust instead of a RAG service:** No vector database daemon, no PyTorch, no GPU contention — just one self-contained library you can embed in a local coding agent, a `vLLM` / `llama.cpp` runtime, a mobile app, or a multi-session server.
 
 ---
 
-## Verified Native Performance (CPU-Only, `0 MB` GPU VRAM, Zero PyTorch)
+## Architecture
 
-- **CPU Q4 ONNX `EmbeddingGemma-2` + Rust `sqlite-vec` (`NoLiMa` 32K Zero-Overlap):** **`20/20 (100.0%)` Recall@6**, `1.14 MB` RAM, **`1.52 ms`** KNN query time (`2.07s` cold load from local HF cache).
-- **4M-Token `:memory:` Ingest:** **`2.22s`** (`15.9 MB` RAM).
-- **Amortized FIFO Eviction (`10 MB` cap, `1.10× → 0.95×` + `VACUUM`):** **`15.9 MB → 8.0 MB`** in **`0.45s`** (`20,000` oldest unpinned chunks evicted; working notes 100% intact; `8.0 MB` portable `snapshot()`).
-- **Pure C11 Zero-Python FFI:** Verified compiling and running [examples/c_smoke.c](examples/c_smoke.c) via `gcc -O2 ... -lcogcache_ffi`.
+```text
+┌──────────────────────────────────────────────────────────────────────────────┐
+│  Active Context Window (L1 — Bounded GPU KV Cache, e.g. 4K–32K tokens)       │
+│    • Recent conversation turns + system instructions                         │
+│    • Compact Working Notes summary (`render_notes()`) + structural outline   │
+│    • Paged spans pulled in on demand via `ToolKit` or passive `search()`     │
+├──────────────────────────────────────────────────────────────────────────────┤
+│  Working Notes (Mutable, Keyed, Exempt from FIFO Eviction)                   │
+│    • Canonical decisions, constraints, status (`active|pinned|superseded`)   │
+│    • Zero-LLM-cost outline note (Session Timeline or Codebase Repo Map)      │
+├──────────────────────────────────────────────────────────────────────────────┤
+│  Paged Archive (Ephemeral `:memory:` or Disk SQLite, FIFO-Capped)            │
+│    • `zlib`-compressed chunks with monotonic sequential `cid` (1, 2, 3, …)   │
+│    • Normalized 128-bit content-hash deduplication before embedding          │
+│    • Contentless-delete FTS5 BM25 (exact symbols, IDs, ports, stack traces)  │
+│    • `sqlite-vec` int8[768] cosine KNN via CPU Q4 ONNX `EmbeddingGemma-2`    │
+└──────────────────────────────────────────────────────────────────────────────┘
+          ▲                                              ▲
+          │ Active tool-calling models (`>= 4B`)         │ Small / non-tool models
+          │ `cc.toolkit()` -> `memory_search`,           │ Passive pre-retrieval:
+          │ `memory_expand`, optional note tools         │ `cc.search(q, window=1, best_last=True)`
+```
+
+---
+
+## Core Features
+
+- **Flexible storage lifecycles:**
+  - **Ephemeral `:memory:` by default** (matching LLM session semantics, zero stale disk leaks) + **`CogCacheManager`** for multi-session LRU isolation sharing one thread-safe embedder.
+  - **Disk-backed SQLite** (`db_path=...`) with automatic WAL checkpointing for persistent agents.
+  - **Portable checkpoints** (`snapshot()` / `from_snapshot()`) serializing the entire store into a single byte blob via `sqlite3_serialize()`.
+- **Zero-config CPU ONNX embeddings (`embedder="auto"`):** Automatically downloads and shares one process-wide Apache-2.0 Q4 `EmbeddingGemma-2` bundle (~198 MB, `0 MB` GPU VRAM) from HuggingFace (`johnrobinsn/cogcache-embeddinggemma-2-onnx`, configurable). Pass `embedder=None` for zero-download BM25-only mode.
+- **Unified hybrid retrieval (`search()` + `expand()`):** Reciprocal Rank Fusion over FTS5 BM25 + int8 cosine KNN, with optional `recency_weight`, `source_prefix` scoping, `multihop` identifier following, `best_last` prompt ordering, and `O(log N)` contiguous `expand(cid, before, after)`.
+- **Working notes (`set_note` / `get_note` / `search_notes` / `render_notes` / `build_outline_note`):** Mutable, eviction-exempt state for tracking canonical decisions and superseding stale facts without bloating the prompt.
+- **Automatic amortized FIFO eviction:** Enforces `max_mb` automatically on ingest (`1.10× → 0.95×` high/low watermark + `FTS5('optimize')` + `VACUUM`, plus optional background thread) while preserving pinned chunks and working notes.
+- **Built-in LLM `ToolKit` (`cc.toolkit(...)`):** Framework-agnostic schemas (`"openai"`, `"anthropic"`, `"mcp"`), compact `system_prompt()`, configurable `tool_prefix` (default `"memory_"` to avoid collisions with `grep`/`web_search`), and guarded `call(name, args)` dispatch across Rust, Python, and C11.
+- **Zero external runtime dependencies:** Pure C11 ABI (`libcogcache_ffi.so`/`.dylib`/`.a` + `cogcache.h`) for C/C++, `llama.cpp`, Swift, Kotlin/JNI, Go, or Node; zero-PyTorch `PyO3` wheel (`abi3-py39`) for Python.
 
 ---
 
 ## Quick Start (`v0.4`)
 
-### Python (Zero PyTorch!)
+### Python (Zero PyTorch)
 ```bash
 cd crates/cogcache-py && maturin develop --release
 ```
@@ -50,18 +82,18 @@ cc = cogcache.CogCache(max_mb=64.0)
 cc.ingest("[session_1 | 2026-05-12] We moved the telemetry listener to port 7412.", source="chat")
 cc.set_note("deploy", "Release Constraints", "CURRENT FINAL: port=7412", constraints=["port=7412"], priority="p0")
 
-# Active tool-calling style (single-chunk pointers + surgical expansion)
+# Direct API: single-chunk pointers + surgical expansion
 hits = cc.search("what did we decide about the port?", top_k=5)
 span = cc.expand(hits[0]["cid"], before=2, after=2)
 
 # Or passive pre-retrieval (expanded & merged spans ready for prompt injection)
 context_spans = cc.search("telemetry port", top_k=6, window=1, max_chars=4000, best_last=True)
 
-# Compact Markdown block of active working notes + portable checkpoint blob
+# Compact Markdown summary of active notes + portable checkpoint blob
 notes_md = cc.render_notes()
 snap = cc.snapshot()
 
-# Ready-to-wire LLM tool calling (OpenAI / vLLM / llama-server / Anthropic / MCP)
+# Ready-to-wire LLM ToolKit (OpenAI / vLLM / llama-server / Anthropic / MCP)
 tk = cc.toolkit(include_notes=True)          # default tool_prefix="memory_" -> memory_search, memory_expand, ...
 tools = tk.schemas("openai")                 # or "anthropic" / "mcp"
 sys_block = tk.system_prompt()               # tool guide + valid cid range + active notes + outline
@@ -70,9 +102,13 @@ tool_out = tk.call("memory_search", {"query": "telemetry port"})
 
 ### Rust
 ```rust
-use cogcache_core::{CogCacheConfig, CogCacheStore, IngestOptions, NoteOptions, SearchOptions};
+use cogcache_core::{
+    CogCacheConfig, CogCacheStore, CogCacheToolKit, IngestOptions, NoteOptions, SearchOptions,
+    ToolKitConfig,
+};
+use std::sync::Arc;
 
-let store = CogCacheStore::open_default(None, CogCacheConfig::default())?;
+let store = Arc::new(CogCacheStore::open_default(None, CogCacheConfig::default())?);
 
 let constraints = vec!["port=7412".to_string()];
 store.set_note(
@@ -88,6 +124,11 @@ store.ingest(
 
 let hits = store.search("telemetry port", SearchOptions { top_k: 5, ..Default::default() })?;
 let ctx = store.expand(hits[0].cid, 2, 2, 4000)?;
+
+// Or expose directly to an LLM tool loop:
+let tk = CogCacheToolKit::new(Arc::clone(&store), ToolKitConfig::default());
+let schemas_json = tk.schemas_json("openai")?;
+let tool_out = tk.call("memory_search", r#"{"query":"telemetry port"}"#)?;
 ```
 
 ### C / C++
@@ -98,9 +139,13 @@ CogCacheEmbedderHandle* emb = cogcache_embedder_default();
 CogCacheHandle* cc = cogcache_open(":memory:", 64.0, 0.0, false, emb);
 cogcache_ingest(cc, "Your long context...", "doc", "", false, true, "");
 
-char* hits_json = cogcache_search_json(cc, "your query", 5, NULL, 0, 0, -1.0, "hybrid", false, false, 280);
-// ... use hits_json ...
-cogcache_free_string(hits_json);
+CogCacheToolKitHandle* tk = cogcache_toolkit_new(cc, true, 1, 4000);
+char* schemas = cogcache_toolkit_schemas_json(tk, "openai");
+char* out = cogcache_toolkit_call(tk, "memory_search", "{\"query\":\"your query\",\"top_k\":5}");
+
+cogcache_free_string(out);
+cogcache_free_string(schemas);
+cogcache_toolkit_close(tk);
 cogcache_close(cc);
 cogcache_embedder_close(emb);
 ```
@@ -129,14 +174,12 @@ cogcache_embedder_close(emb);
 
 ---
 
-## Examples & Model Performance
+## Verified Performance & Benchmarks
 
-See **[examples/README.md](examples/README.md)** for full setup guides, `vLLM` launch flags, and complete benchmarks:
-- **[examples/vllm_agent.py](examples/vllm_agent.py)** — Minimal zero-PyTorch Python agent wiring Rust `cogcache` to any OpenAI-compatible tool-calling LLM (`google/gemma-4-E4B-it`, `Qwen/Qwen3.5-4B`, etc.).
-- **[examples/benchmark_4m.py](examples/benchmark_4m.py)** — Runnable **`32K → 115K → 512K → 1M → 4M`** scaling demo comparing Full KV vs. Rust `CogCache` live (plus `--no-llm` CPU-only mode).
-- **[examples/c_smoke.c](examples/c_smoke.c)** — Pure C11 zero-Python example using `cogcache.h` + `libcogcache_ffi`.
-
-> **Tool-calling caveat:** Active page-fault tools (`search` + `expand`) require a model with reliable native function calling (e.g., `google/gemma-4-E4B-it`, `Qwen/Qwen3.5-4B`, `CogCore-Qwen3.5-4B-v91`, or larger models). Small/weak tool callers (e.g., `2B` models) can over-search or hallucinate chunk IDs; for those models, use passive `store.search(query, window=1, max_chars=..., best_last=True)` pre-retrieval instead.
+### Native Engine (CPU-Only, `0 MB` GPU VRAM, Zero PyTorch)
+- **Zero-overlap semantic recall (`NoLiMa 32K`):** **`20/20 (100.0%)` Recall@6**, `1.14 MB` RAM, **`1.52 ms`** KNN query time (`2.07s` cold load from local HF cache).
+- **4M-token `:memory:` ingest:** **`2.22s`** (`15.9 MB` RAM).
+- **Amortized FIFO eviction (`10 MB` cap, `1.10× → 0.95×` + `VACUUM`):** **`15.9 MB → 8.0 MB`** in **`0.45s`** (`20,000` oldest unpinned chunks evicted; working notes 100% intact).
 
 ### Scaling from `32K` to `4M` Tokens (`google/gemma-4-E4B-it`, Live via [examples/benchmark_4m.py](examples/benchmark_4m.py))
 
@@ -148,7 +191,7 @@ See **[examples/README.md](examples/README.md)** for full setup guides, `vLLM` l
 | **`1M`** | `~1.05M` | *Exceeds `128K` (~`16.8 GB` KV)* | **`100.0%` (`6/6`)** | **`49.9 MB`** | **`7.0s`** | `2.93 MB` |
 | **`4M`** | **`~4.19M`** | *Exceeds `128K` (~`67.1 GB` KV)* | **`100.0%` (`6/6`)** | **`50.1 MB`** (`1,340×` less) | **`6.8s`** | **`8.86 MB`** |
 
-### Standard Long-Context Benchmarks: `google/gemma-4-E4B-it` (`128K` Full KV vs. Rust `CogCache`)
+### Standard Long-Context & Codebase Benchmarks: `google/gemma-4-E4B-it` (`128K` Full KV vs. Rust `CogCache`)
 
 Measured end-to-end with [examples/vllm_agent.py](examples/vllm_agent.py) + CPU Q4 ONNX `EmbeddingGemma-2` (`0 MB` embedder VRAM, zero PyTorch):
 
@@ -162,6 +205,31 @@ Measured end-to-end with [examples/vllm_agent.py](examples/vllm_agent.py) + CPU 
 | **`LongCodeQA` (`32K–128K` real repos, `n=75`)** | `27K–100K` | `49.3%` | **`65.3%`** (`+16.0 pts`; **`76.0%` @ `1M`**) | `1,041.3 MB` | **`91.9 MB`** | **`11.3×`** (`135×` @ `1M`) |
 | **`RepoQA` (6-lang code search, `n=30`)** | `25K–95K` | `73.3%` fn | **`90.0%` fn** (`96.7%` file; `83.3%` file `>128K`) | `883.2 MB` | **`82.0 MB`** | **`10.8×`** |
 | **7-Suite Macro Mean (`<=128K` head-to-head)** | `21K–120K` | **`73.7%`** | **`83.3%` (`+9.6`)** | **`1,006.3 MB`** | **`56.5 MB`** | **`17.8×` avg** |
+
+On models trained specifically for disciplined tool use and concise reasoning (such as `CogCore-Qwen3.5-4B-v91`), `CogCache` reaches **`79.2%`** on `MemoryAgentBench` (`96%` on superseded facts, vs. `40.0%` Full KV / `4.8%` stock `Qwen3.5-4B`), **`95.0%`** on `NoLiMa 128K`, and **`100.0%`** on `E3-Long 4M` at `21×–61×` less KV VRAM. See **[examples/README.md](examples/README.md)** for full tables and launch commands.
+
+---
+
+## Design Notes & Trade-Offs
+
+- **Tool-calling model quality bar:** Active page-fault tools (`memory_search` + `memory_expand`) shine on models with reliable native function calling (`>= 4B` such as `google/gemma-4-E4B-it`, `Qwen/Qwen3.5-4B`, `CogCore-Qwen3.5-4B-v91`, or larger/frontier models). Small or weak tool callers (e.g., `2B` models) can over-search or hallucinate chunk IDs; for those models, skip tools and use passive `store.search(query, window=1, max_chars=..., best_last=True)` pre-retrieval instead.
+- **Why `ToolKit` marks repeat hits inline (`[cid=42/500 | already shown]`):** Hiding previously seen `cid`s from subsequent searches forces low-relevance distractors into the prompt when a model re-queries a topic. Marking them inline preserves ranking fidelity while signaling that the span is already in L1.
+- **Incremental vs. cold-start CPU indexing:** In live agentic sessions, only a few chunks spill out of L1 per turn (`~40–150 ms` on CPU, invisible alongside generation). Cold dense-embedding an entire `1M`-token repo from scratch on CPU is a one-time worst case — amortize it via `snapshot()` checkpoints, or ingest with `embed=False` for instant BM25 (`2.2s` at `4M` tokens).
+
+---
+
+## Crates & Examples
+
+| Path | Artifact / Role |
+| :--- | :--- |
+| `crates/cogcache-core` | Rust library (`cogcache_core`): core engine, `OnnxEmbeddingGemma2`, `CogCacheManager`, `CogCacheToolKit` |
+| `crates/cogcache-ffi` | `libcogcache_ffi.so` / `.a` + `include/cogcache.h`: pure C11 ABI (zero Python) |
+| `crates/cogcache-py` | `cogcache` Python wheel (`PyO3`, `abi3-py39`, zero PyTorch) |
+| [examples/vllm_agent.py](examples/vllm_agent.py) | Minimal zero-PyTorch agent wiring `store.toolkit()` to `vLLM` / `llama-server` (`google/gemma-4-E4B-it`, `Qwen/Qwen3.5-4B`) |
+| [examples/benchmark_4m.py](examples/benchmark_4m.py) | Live `32K → 4M` scaling comparison vs. Full KV (plus `--no-llm` CPU-only mode) |
+| [examples/c_smoke.c](examples/c_smoke.c) | Pure C11 zero-Python smoke test covering store, notes, `ToolKit`, and snapshot serialization |
+
+See **[examples/README.md](examples/README.md)** for complete setup instructions and `vLLM` launch flags.
 
 ---
 

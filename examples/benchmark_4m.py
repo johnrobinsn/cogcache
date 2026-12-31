@@ -3,7 +3,7 @@
 
 Compares native Full KV (up to the model's 128K ceiling) against the zero-PyTorch
 Rust `cogcache` engine (ephemeral `:memory:` SQLite + FTS5 + CPU Q4 ONNX
-`sqlite-vec` + native tool calling `search` / `expand`).
+`sqlite-vec` + native tool calling `memory_search` / `memory_expand`).
 
 Features 6 non-trivial tasks buried across the full stream depth (5%..96%):
   1. 3-revision superseded config value (must find highest-cid / latest override)

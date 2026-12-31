@@ -9,7 +9,8 @@ Requirements:
 Example vLLM server command (Gemma 4 E4B):
   vllm serve google/gemma-4-E4B-it \
       --port 8199 --max-model-len 131072 \
-      --enable-auto-tool-choice --tool-call-parser gemma4 --reasoning-parser gemma4
+      --enable-auto-tool-choice --tool-call-parser gemma4 --reasoning-parser gemma4 \
+      --served-model-name gemma4-e4b
 """
 
 from __future__ import annotations
@@ -120,9 +121,10 @@ def ask_with_cogcache(
                 fn = tc.get("function") or {}
                 fname = str(fn.get("name") or "")
                 raw_args = fn.get("arguments") or "{}"
+                args_str = raw_args if isinstance(raw_args, str) else json.dumps(raw_args)
 
                 tool_out = tk.call(fname, raw_args)
-                actions.append(f"{fname}({raw_args[:60]})")
+                actions.append(f"{fname}({args_str[:60]})")
                 messages.append(
                     {
                         "role": "tool",
