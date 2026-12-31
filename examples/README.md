@@ -18,7 +18,7 @@ CogCache supports two retrieval modes through the unified `search(...)` API:
    The model sees a tiny pinned outline note (~350 tokens) and actively calls `memory_search(query)` and `memory_expand(cid, before, after)` to page evicted spans back into active context on demand.
    **Caveat:** Active tool calling requires a model with reliable native function calling and disciplined search behavior.
    - **Too weak (`< 3B` / weak tool callers):** In our tests, `google/gemma-4-E2B-it` (`2.3B` effective) over-searched on `88%` of questions and occasionally hallucinated invalid chunk IDs, *dropping* LoCoMo accuracy from `47%` (passive) to `39%` (tools).
-   - **Works well (`>= 4B` strong native tool callers):** **`google/gemma-4-E4B-it`** (`4.5B` effective, Apache 2.0), **`Qwen/Qwen3.5-4B`** (with `qwen3_coder` tool parser), and RLVR-trained tool models like **`CogCore-Qwen3.5-4B-v91`** (as well as larger 14B–31B+ / frontier API models) issue surgical, low-turn queries and match or beat native `128K–256K` Full KV at `5×–89×` less KV-cache VRAM.
+   - **Works well (`>= 4B` strong native tool callers):** **`google/gemma-4-E4B-it`** (`4.5B` effective, Apache 2.0), **`Qwen/Qwen3.5-4B`** (with `qwen3_coder` tool parser), and RLVR-trained tool models like **[`johnrobinsn/CogCore-Qwen3.5-4B`](https://huggingface.co/johnrobinsn/CogCore-Qwen3.5-4B)** ([FP8](https://huggingface.co/johnrobinsn/CogCore-Qwen3.5-4B-FP8) / [GGUF](https://huggingface.co/johnrobinsn/CogCore-Qwen3.5-4B-GGUF)) — as well as larger 14B–31B+ / frontier API models — issue surgical, low-turn queries and match or beat native `128K–256K` Full KV at `5×–89×` less KV-cache VRAM.
 2. **Passive Pre-Retrieval (`store.search(..., window=1, max_chars=..., best_last=True)`) — Fallback for non-tool-calling / small models:**
    If your target model does not support reliable function calling, skip tool definitions and inject `store.search(question, top_k=6, window=1, max_chars=6000, best_last=True)` directly into the prompt (this is still enough for `100%` Recall@6 on `NoLiMa` and `96%` on `TTL-Bank77`).
 
@@ -43,7 +43,7 @@ vllm serve google/gemma-4-E4B-it \
   --served-model-name gemma4-e4b
 ```
 
-*(For **`Qwen/Qwen3.5-4B`**, serve with `--tool-call-parser qwen3_coder --reasoning-parser qwen3` and pass `--model Qwen/Qwen3.5-4B` to the script.)*
+*(For **`Qwen/Qwen3.5-4B`** or **[`johnrobinsn/CogCore-Qwen3.5-4B`](https://huggingface.co/johnrobinsn/CogCore-Qwen3.5-4B)**, serve with `--tool-call-parser qwen3_coder --reasoning-parser qwen3` and pass `--model ...` to the script.)*
 
 ### Run the demo
 ```bash
@@ -134,7 +134,7 @@ Replacing the outline note with a zero-LLM-cost **Repo Map note** (file paths, `
 
 *(Note on indexing time: in normal incremental agentic/chat usage, only a few chunks spill out of active context per turn — `~40–150 ms` on CPU, invisible alongside LLM generation. The benchmark's cold-start dense indexing of an entire `1M`-token repo from scratch is a one-time worst case amortized across queries, checkpointable via `snapshot()`, or avoidable via instant FTS5 ingest [`2.2s` @ `4M` tok] + background dense backfill / optional GPU ONNX EP.)*
 
-### Reference: `Qwen3.5-4B` & `CogCore-Qwen3.5-4B-v91` (`256K` Full KV vs. `CogCache` Tools)
+### Reference: `Qwen3.5-4B` & [`johnrobinsn/CogCore-Qwen3.5-4B`](https://huggingface.co/johnrobinsn/CogCore-Qwen3.5-4B) (`256K` Full KV vs. `CogCache` Tools)
 
 Models with stronger multi-step tool-calling discipline close even the `LoCoMo` multi-hop gap and rescue hybrid linear-attention models from `256K` Full KV collapse:
 
