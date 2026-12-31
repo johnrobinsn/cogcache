@@ -1,3 +1,7 @@
+<p align="center">
+  <img src="assets/header.jpg" alt="CogCache — OS-style virtual memory for LLMs" width="100%">
+</p>
+
 # CogCache
 
 **Running out of VRAM every time you push a local LLM past 32K context?**
