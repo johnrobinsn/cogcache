@@ -86,7 +86,7 @@ python3 examples/benchmark_4m.py --no-llm
 | **`1M`** | `~1,048,588` | *Exceeds `128K` limit* | *~`16.8 GB` theoretical KV* | **`100.0%` (`6/6`)** | **`49.9 MB`** | **`7.0s`** | `2.93 MB` (`21.5s`) |
 | **`4M`** | **`~4,194,566`** | *Exceeds `128K` limit* | *~`67.1 GB` theoretical KV*\* | **`100.0%` (`6/6`)** | **`50.1 MB`** (**`1,340×` less**) | **`6.8s`** (`42.8 ms` search) | **`8.86 MB`** (`20.5s`) |
 
-*\*`67.1 GB` is for `Gemma 4 E4B`'s heavily KV-shared architecture (only 4 full-attention layers, `16 KiB/tok` BF16). On a standard full-attention 3B–8B model (`176 KiB/tok`), `4M` tokens of BF16 KV cache exceeds `700 GB`.*
+*\*`67.1 GB` is for `Gemma 4 E4B`'s heavily KV-shared architecture (only 4 full-attention layers, `16 KiB/tok` BF16). On standard full-attention 4B–8B GQA models like `Llama-3.1-8B` or `Qwen3-4B/8B` (`128–144 KiB/tok`), `4M` tokens of BF16 KV cache takes `~550–620 GB`.*
 
 Notice the flat **`O(1)` curve** across a **`128×`** increase in context length (`32K → 4.19M`): GPU KV VRAM stays pinned at **`~50 MB`**, end-to-end query time stays pinned at **`6.3–7.8s`** (`5.5×` faster than `115K` Full KV), and the entire `4.19M`-token searchable archive lives in **`8.86 MB` of host `:memory:` SQLite RAM**.
 
