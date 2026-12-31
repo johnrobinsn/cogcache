@@ -1,8 +1,15 @@
 # CogCache
 
-**Flexible, OS-style virtual memory for LLMs** — built in Rust with statically bundled **SQLite + FTS5 + `sqlite-vec` + `zlib` + CPU Q4 ONNX `EmbeddingGemma-2`**.
+**Running out of VRAM every time you push a local LLM past 32K context?**
 
-Ships as a **Rust library**, a **pure C11 ABI** (`libcogcache_ffi` + `cogcache.h`, zero Python runtime), and a **zero-PyTorch Python wheel** (`import cogcache`) with **`0 MB` GPU VRAM** overhead.
+KV cache devours gigabytes of GPU memory, attention turns blurry long before you hit OOM, and the moment a long session or codebase crosses `max_model_len`, your model hits a hard wall.
+
+**CogCache gives local and agentic LLMs tens of millions of tokens of external virtual memory — for `0 MB` of extra GPU VRAM.**
+
+Treat the context window like **L1 cache**, and let CogCache manage everything else in compressed, searchable host RAM or on disk:
+- **Millions of tokens in megabytes of RAM:** `4M` searchable tokens fits in **`~9–25 MB`** of host RAM. Give CogCache a `64–256 MB` budget and you can hold **tens of millions of tokens** in memory — or point `db_path` at disk to scale even further — while GPU KV cache stays flat at **`~35–110 MB`**.
+- **Sharper *and* faster than stuffing Full KV:** On `google/gemma-4-E4B-it`, CogCache beats native `128K` Full KV by **`+9.6` points** across 7 benchmarks (`83.3%` vs. `73.7%`) while cutting KV-cache VRAM by **`18×` on average** (and **`1,340×`** at `4M` tokens).
+- **Zero-bloat native Rust engine:** Statically bundles **SQLite + FTS5 + `sqlite-vec` + `zlib` + CPU Q4 ONNX `EmbeddingGemma-2`**. Ships as a **Rust library**, a **pure C11 ABI** (`libcogcache_ffi` + `cogcache.h`, zero Python runtime), and a **zero-PyTorch Python wheel** (`import cogcache`).
 
 ---
 
@@ -18,9 +25,7 @@ Every few months a new LLM advertises a larger context window — 128K, 256K, 1M
 
 Instead of cramming every past turn, tool output, and repository file into bloated weights or an oversized KV cache, keep the LLM focused on what it does best — **fast reasoning and disciplined tool use** (a lean *cognitive core*) — and pair it with a dedicated, flexible **external memory system**.
 
-`CogCache` treats the LLM's context window like **L1 cache** and manages everything else as compressed, searchable virtual memory in host RAM or on disk:
-
-- **Why text-level virtual memory beats KV compression:** Paging exact text spans back into a bounded prompt lets *every layer* of the transformer re-attend natively with zero model surgery, while compressed text is **`1,000×–7,000×` smaller** than BF16 KV tensors (`~9–25 MB` of host RAM holds `4M` searchable tokens).
+- **Why text-level virtual memory beats KV compression:** Paging exact text spans back into a bounded L1 prompt lets *every layer* of the transformer re-attend natively with zero model surgery, while compressed text is **`1,000×–7,000×` smaller** than BF16 KV tensors.
 - **Why embedded Rust instead of a RAG service:** No vector database daemon, no PyTorch, no GPU contention — just one self-contained library you can embed in a local coding agent, a `vLLM` / `llama.cpp` runtime, a mobile app, or a multi-session server.
 
 ---
@@ -230,6 +235,16 @@ On models trained specifically for disciplined tool use and concise reasoning (s
 | [examples/c_smoke.c](examples/c_smoke.c) | Pure C11 zero-Python smoke test covering store, notes, `ToolKit`, and snapshot serialization |
 
 See **[examples/README.md](examples/README.md)** for complete setup instructions and `vLLM` launch flags.
+
+---
+
+## Integrating with Agentic LLMs
+
+- **In-Process Harness + `ToolKit` (tested end-to-end):** Embed `CogCache` directly inside your Rust, Python, or C/C++ agent loop (see [examples/vllm_agent.py](examples/vllm_agent.py)). The harness automatically spills evicted turns and bulky tool outputs into `cc.ingest(...)`, injects `tk.system_prompt()`, passes `tk.schemas("openai")`, and routes `tk.handles_tool(name)` calls to `tk.call(name, args)`.
+- **Other Integration Patterns (supported by `ToolKit`, not yet packaged as standalone binaries):**
+  - **MCP server (`stdio`):** `tk.schemas("mcp")` and `tk.call(...)` map directly onto MCP `tools/list` and `tools/call` for external hosts like Claude Code, Cursor, or Zed (pair with a compaction hook or repo indexer for automatic ingest).
+  - **CLI + Agent Skill (`SKILL.md`):** Wrap `ingest`/`search`/`expand`/`note` in a small CLI for shell-capable coding agents without running a server.
+  - **Python agent frameworks (LangGraph, OpenAI Agents SDK, PydanticAI):** Register `tk.schemas()` + `tk.call()` as tools and hook `cc.ingest()` into context-trimming middleware.
 
 ---
 
