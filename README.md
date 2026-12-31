@@ -55,6 +55,16 @@ Instead of cramming every past turn, tool output, and repository file into bloat
           │ `memory_expand`, optional note tools         │ `cc.search(q, window=1, best_last=True)`
 ```
 
+### Two Retrieval Modes: Active vs. Passive
+
+1. **Active Page-Fault Mode (`ToolKit` — recommended for `>= 4B` tool-calling models):**
+   - **No pre-search before generation.** On each turn, inject only `tk.system_prompt()` (tool guide + active working notes + structural outline, ~350–650 tokens) alongside recent L1 turns and pass `tk.schemas("openai")` to your LLM.
+   - If L1 or working notes already contain the answer, the model responds immediately with zero retrieval calls. When it needs evicted context, it triggers a page fault (`memory_search` / `memory_expand`), letting it formulate targeted queries and run multi-hop lookups without stuffing unrequested chunks into L1.
+   - See [examples/vllm_agent.py](examples/vllm_agent.py) for a complete runnable `vLLM` / OpenAI-compatible loop, [examples/benchmark_4m.py](examples/benchmark_4m.py) for the `32K → 4M` multi-hop benchmark, and [examples/c_smoke.c](examples/c_smoke.c) for pure C11 usage.
+2. **Passive Pre-Retrieval Mode (fallback for `< 4B` or non-tool-calling models):**
+   - Before calling generate, run `cc.search(user_msg, top_k=6, window=1, max_chars=4000, best_last=True)` and inject the returned merged spans directly into the L1 prompt — zero tool calls required.
+   - See [examples/README.md](examples/README.md) for setup guides, `vLLM` flags, and mode trade-offs.
+
 ---
 
 ## Core Features
