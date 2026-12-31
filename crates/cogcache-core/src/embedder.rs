@@ -12,7 +12,10 @@ pub mod onnx_embedder {
     use ndarray::Array2;
     use once_cell::sync::{Lazy, OnceCell};
     use ort::environment::Environment;
-    use ort::session::{builder::GraphOptimizationLevel, Session};
+    use ort::session::{
+        builder::{AutoDevicePolicy, GraphOptimizationLevel},
+        Session,
+    };
     use ort::value::Tensor;
     use std::sync::Arc;
 
@@ -223,8 +226,13 @@ pub mod onnx_embedder {
                 .map_err(|e| CogCacheError::Embedder(format!("Failed loading tokenizer {:?}: {}", tok_path, e)))?;
 
             let env = get_ort_env()?;
+            // Force CPU-only EP selection (0 MB GPU VRAM). ORT's default `MaxEfficiency` policy
+            // auto-registers CoreML EP on macOS, which rejects 0-row multimodal inputs (`{0, 512}`)
+            // during text-only EmbeddingGemma-2 inference.
             let session = Session::builder(env)
                 .map_err(|e| CogCacheError::Embedder(format!("ORT session builder error: {}", e)))?
+                .with_auto_device(AutoDevicePolicy::PreferCPU)
+                .map_err(|e| CogCacheError::Embedder(format!("ORT auto device policy error: {}", e)))?
                 .with_optimization_level(GraphOptimizationLevel::Level3)
                 .map_err(|e| CogCacheError::Embedder(format!("ORT opt level error: {}", e)))?
                 .with_intra_threads(cfg.intra_threads)
@@ -430,6 +438,45 @@ pub mod onnx_embedder {
                 all.extend(self.encode_batch(&prefixed)?);
             }
             Ok(all)
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        /// Verifies live CPU ONNX EmbeddingGemma-2 encoding (notably catching macOS CoreML EP
+        /// failures on 0-row multimodal inputs). Run with `cargo test -- --ignored`.
+        #[test]
+        #[ignore]
+        fn test_onnx_embedding_gemma2_cpu_encode() {
+            let emb = OnnxEmbeddingGemma2::shared_default().expect("load EmbeddingGemma-2 ONNX");
+            let docs = emb
+                .encode(
+                    &[
+                        "Emergency vault passphrase is CRIMSON-FALCON-8841 in ap-southeast-4.",
+                        "SQLite B-tree pages store sorted keys for fast range scans.",
+                    ],
+                    false,
+                )
+                .expect("CPU ONNX doc encode");
+            assert_eq!(docs.len(), 2);
+            assert_eq!(docs[0].len(), emb.dim());
+
+            let queries = emb
+                .encode(&["contingency credentials and failover region"], true)
+                .expect("CPU ONNX query encode");
+            assert_eq!(queries.len(), 1);
+
+            let dot = |a: &[f32], b: &[f32]| -> f32 {
+                a.iter().zip(b.iter()).map(|(x, y)| x * y).sum()
+            };
+            let sim_vault = dot(&queries[0], &docs[0]);
+            let sim_sqlite = dot(&queries[0], &docs[1]);
+            assert!(
+                sim_vault > sim_sqlite,
+                "expected semantic match sim_vault ({sim_vault:.4}) > sim_sqlite ({sim_sqlite:.4})"
+            );
         }
     }
 }
