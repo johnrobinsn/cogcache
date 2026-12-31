@@ -21,7 +21,7 @@ Treat the context window like **L1 cache**, and let CogCache manage everything e
 
 Every few months a new LLM advertises a larger context window — 128K, 256K, 1M+ tokens. In practice, **a giant context window is not a memory system**; it is an expensive, linearly growing, increasingly blurry RAM buffer:
 
-1. **KV-cache VRAM explodes linearly:** On a heavily KV-shared model like `google/gemma-4-E4B-it` (`16 KiB/tok` BF16), `4M` tokens would require `~67 GB` of KV cache; on a standard full-attention 3B–8B model (`176 KiB/tok`), `4M` tokens exceeds `700 GB` per session.
+1. **KV-cache VRAM grows linearly — and fast** (while full-attention prefill scales quadratically): On a heavily KV-shared model like `google/gemma-4-E4B-it` (`16 KiB/tok` BF16), `4M` tokens would require `~67 GB` of KV cache; on a standard full-attention 3B–8B model (`176 KiB/tok`), `4M` tokens exceeds `700 GB` per session.
 2. **Reasoning degrades well before VRAM runs out:** Stuffing 64K–256K tokens directly into attention dilutes focus and triggers thinking loops — even strong native `128K` models drop `10–24` points on superseded facts and multi-file repositories.
 3. **Hard context ceilings are brittle:** Once a conversation or codebase crosses a model's `max_model_len`, native Full KV fails completely.
 
